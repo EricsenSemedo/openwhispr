@@ -19,7 +19,19 @@ const source = ts.createSourceFile(
 );
 let transcribe;
 let policyChanged;
+let activeModelLabel;
+let generateUploadTitle;
 function visit(node) {
+  if (ts.isVariableDeclaration(node) && node.name.getText(source) === "getActiveModelLabel") {
+    activeModelLabel = ts.transpileModule(`(${node.initializer.getText(source)})`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+  }
+  if (ts.isVariableDeclaration(node) && node.name.getText(source) === "generateTitle") {
+    generateUploadTitle = ts.transpileModule(`(${node.initializer.getText(source)})`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+  }
   if (ts.isVariableDeclaration(node) && node.name.getText(source) === "handleTranscribe") {
     transcribe = node.initializer.getText(source);
   }
@@ -36,6 +48,13 @@ const callbacks = ts.transpileModule(
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
 ).outputText;
 
+const UPLOAD_CANCELLED_CODES = new Set([
+  "UPLOAD_CANCELLED",
+  "AUDIO_OPERATION_CANCELLED",
+  "AUTH_CONTEXT_CHANGED",
+  "TRANSCRIPTION_CANCELLED",
+]);
+
 for (const phase of ["title", "save"]) {
   test(`upload revocation during ${phase} processing exits progress and suppresses late completion`, async () => {
     const entered = deferred();
@@ -51,13 +70,17 @@ for (const phase of ["title", "save"]) {
       batch: { isProcessing: false },
       usePolicyStore: { getState: () => ({ allowed: true }) },
       isAudioFeatureAllowed: (policy) => policy.allowed,
+      isAudioFeatureDenied: (policy) => !policy.allowed,
       uploadRestrictionKey,
       isManagedTranscriptionActive: () => false,
       isTranscriptionContextAllowed: () => true,
       getSettings: () => ({}),
       downloadedTempPath: null,
       runIdRef: { current: 0 },
+      captureInferenceOwner: () => () => true,
       activeRequestIdRef,
+      subscribeAccountLeft: () => () => {},
+      UPLOAD_CANCELLED_CODES,
       singleDownloadIdRef: { current: null },
       crypto: { randomUUID: () => "upload-request" },
       setState: (state) => states.push(state),
@@ -72,6 +95,7 @@ for (const phase of ["title", "save"]) {
       selectedFolderId: "",
       isOpenWhisprCloud: false,
       managedActive: false,
+      uploadInPieces: false,
       isLargeFile: false,
       progressRef: { current: null },
       progressCleanupRef: { current: null },
@@ -118,6 +142,74 @@ for (const phase of ["title", "save"]) {
   });
 }
 
+test("switching workspaces mid-upload skips AI title generation and uses fallback", async () => {
+  let ownerCurrent = true;
+  let titleCalls = 0;
+  const saved = [];
+  const noop = () => {};
+  const context = {
+    file: { path: "/tmp/audio.wav", name: "audio.wav", fromUrl: false },
+    batch: { isProcessing: false },
+    usePolicyStore: { getState: () => ({ allowed: true }) },
+    isAudioFeatureAllowed: () => true,
+    isManagedTranscriptionActive: () => false,
+    isTranscriptionContextAllowed: () => true,
+    getSettings: () => ({}),
+    downloadedTempPath: null,
+    runIdRef: { current: 0 },
+    captureInferenceOwner: (scope) => {
+      assert.equal(scope, "noteFormatting");
+      return () => ownerCurrent;
+    },
+    activeRequestIdRef: { current: null },
+    subscribeAccountLeft: () => () => {},
+    noteSpaceIdRef: { current: null },
+    singleDownloadIdRef: { current: null },
+    crypto: { randomUUID: () => "upload-request" },
+    setState: noop,
+    setError: noop,
+    setProgress: noop,
+    setChunkProgress: noop,
+    setDiarizationWarning: noop,
+    setResult: noop,
+    setPartialWarning: noop,
+    setNoteId: noop,
+    setDownloadedTempPath: noop,
+    selectedFolderId: "",
+    isOpenWhisprCloud: false,
+    managedActive: false,
+    uploadInPieces: false,
+    isLargeFile: false,
+    progressRef: { current: null },
+    progressCleanupRef: { current: null },
+    setInterval: () => 1,
+    clearInterval: noop,
+    buildDiarizationSettings: async () => ({ enabled: false }),
+    buildTranscriptionConfig: () => ({}),
+    transcribeFileWithSpeakers: async () => {
+      ownerCurrent = false;
+      return { success: true, text: "Workspace A transcript" };
+    },
+    generateTitle: async () => {
+      titleCalls += 1;
+      return "Leaked title";
+    },
+    uploadTitleFallback: () => "Fallback title",
+    saveUploadNote: async (note) => {
+      saved.push(note);
+      return { success: true, note: { id: 1 } };
+    },
+    onNoteCreated: noop,
+    transcriptionErrorKey: () => undefined,
+    window: { electronAPI: {} },
+    t: (key) => key,
+  };
+  await vm.runInNewContext(callbacks, context).transcribe();
+  assert.equal(titleCalls, 0);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].title, "Fallback title");
+});
+
 test("main policy refusals appear in Spanish upload errors", async (t) => {
   const previousLanguage = i18nMain.language;
   changeLanguage("es");
@@ -143,7 +235,11 @@ test("main policy refusals appear in Spanish upload errors", async (t) => {
       getSettings: () => ({}),
       downloadedTempPath: null,
       runIdRef: { current: 0 },
+      mountedRef: { current: true },
+      captureInferenceOwner: () => () => true,
       activeRequestIdRef: { current: null },
+      subscribeAccountLeft: () => () => {},
+      UPLOAD_CANCELLED_CODES,
       crypto: { randomUUID: () => "upload-request" },
       setState: (state) => states.push(state),
       setError: (error) => errors.push(error),
@@ -152,6 +248,7 @@ test("main policy refusals appear in Spanish upload errors", async (t) => {
       setDiarizationWarning: noop,
       isOpenWhisprCloud: false,
       managedActive: false,
+      uploadInPieces: false,
       progressRef: { current: null },
       progressCleanupRef: { current: null },
       setInterval: () => 1,
@@ -159,6 +256,7 @@ test("main policy refusals appear in Spanish upload errors", async (t) => {
       buildDiarizationSettings: async () => ({ enabled: false }),
       buildTranscriptionConfig: () => ({}),
       transcribeFileWithSpeakers: async () => audioFeatureFailure(snapshot, "upload"),
+      window: { electronAPI: {} },
       transcriptionErrorKey: () => undefined,
       t: (key) => key,
     };
@@ -194,4 +292,116 @@ test("an upload refused before it starts names the reason the policy gives", asy
 
     assert.deepEqual(errors, [expected]);
   }
+});
+
+test("an upload refused for its local model shows the reason instead of nothing", async () => {
+  const { transcriptionChoiceRefusal } = await import("../../src/stores/policyRules.ts");
+  const managed = (allowedModes, allowedLocalModels) => ({
+    status: "managed",
+    appVersion: "1.11.1",
+    policy: {
+      transcription: { allowedModes, allowedLocalModels, allowedByokProviders: [] },
+      features: {},
+      minAppVersion: null,
+    },
+  });
+  const settings = {
+    uploadTranscriptionMode: "local",
+    localTranscriptionProvider: "whisper",
+    whisperModel: "small",
+    cloudTranscriptionProvider: "",
+  };
+  for (const [policy, expected] of [
+    [managed(["local"], ["base"]), "models.policy.modelBlocked"],
+    [managed(["openwhispr"], null), "models.policy.modeBlocked"],
+    [{ status: "loading", policy: null }, "common.managedByOrg"],
+  ]) {
+    const errors = [];
+    const states = [];
+    const context = {
+      file: { path: "/tmp/audio.wav" },
+      batch: { isProcessing: false },
+      usePolicyStore: { getState: () => policy },
+      isAudioFeatureAllowed: () => true,
+      isManagedTranscriptionActive: () => false,
+      isTranscriptionContextAllowed: () => false,
+      transcriptionChoiceRefusal,
+      getSettings: () => settings,
+      setError: (error) => errors.push(error),
+      setState: (state) => states.push(state),
+      t: (key) => key,
+    };
+
+    await vm.runInNewContext(callbacks, context).transcribe();
+
+    assert.deepEqual(errors, [expected]);
+    assert.deepEqual(states, ["error"], "the error view only renders in the error state");
+  }
+});
+
+test("the upload label never names a model the policy won't run", () => {
+  const label = (uploadChoiceRefusal, overrides = {}) =>
+    vm.runInNewContext(activeModelLabel, {
+      managed: { kind: "none" },
+      isOpenWhisprCloud: false,
+      useLocalWhisper: true,
+      localTranscriptionProvider: "whisper",
+      whisperModel: "",
+      parakeetModel: "",
+      cohereModel: "",
+      isSelfHosted: false,
+      uploadChoiceRefusal,
+      t: (key) => key,
+      ...overrides,
+    })();
+
+  assert.equal(label({ code: "POLICY_MODEL_BLOCKED" }), "models.policy.chooseModel");
+  assert.equal(
+    label({ code: "POLICY_MODEL_BLOCKED" }, { localTranscriptionProvider: "nvidia" }),
+    "models.policy.chooseModel"
+  );
+  assert.equal(label(null, { whisperModel: "small" }), "Whisper · small");
+  assert.equal(label(null), "Whisper · base", "a guest's blank still means the engine default");
+});
+
+test("upload title generation uses the noteFormatting route and skips text-edit cleanup models", async () => {
+  const { selectResolvedNoteFormatting } = await import("../../src/stores/settingsStore.ts");
+  const resolvedWithTextEditCleanup = selectResolvedNoteFormatting({
+    enterpriseSetupMode: "manual",
+    noteFormattingMode: "local",
+    noteFormattingProvider: "",
+    noteFormattingModel: "",
+    cleanupMode: "local",
+    cleanupProvider: "local",
+    cleanupModel: "openwhispr-text-edit-2b-v1-q4_k_m",
+  });
+  assert.equal(resolvedWithTextEditCleanup.model, "");
+
+  const calls = [];
+  const run = (noteFormatting) =>
+    vm.runInNewContext(generateUploadTitle, {
+      getSettings: () => ({ autoGenerateNoteTitle: true }),
+      noteFormatting,
+      generateNoteTitle: async (text, model, config) => {
+        calls.push({ text, model, config });
+        return "Generated";
+      },
+    });
+
+  assert.equal(
+    await run({ isCloudMode: false, modelId: resolvedWithTextEditCleanup.model })(
+      "Transcript",
+      "req-1"
+    ),
+    ""
+  );
+  assert.equal(calls.length, 0);
+
+  assert.equal(
+    await run({ isCloudMode: false, modelId: "qwen3-4b-q4_k_m" })("Transcript", "req-2"),
+    "Generated"
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { text: "Transcript", model: "qwen3-4b-q4_k_m", config: { requestId: "req-2" } },
+  ]);
 });

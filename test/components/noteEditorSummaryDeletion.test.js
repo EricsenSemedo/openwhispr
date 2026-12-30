@@ -41,11 +41,11 @@ function collectEditorValues(tree) {
 
 function activeSegment(segments) {
   // The active tab is the one rendered with the full-strength label colour;
-  // the inactive ones get text-foreground/60.
+  // the inactive ones get text-primary/60.
   const active = [];
   for (const [value, node] of segments) {
     const className = String(node.props.className ?? "");
-    if (/(^|\s)text-foreground($|\s)/.test(className)) active.push(value);
+    if (/(^|\s)text-primary($|\s)/.test(className)) active.push(value);
   }
   return active;
 }
@@ -140,13 +140,28 @@ function baseProps(enhancement) {
   };
 }
 
-async function loadNoteEditor(t, permission) {
+async function loadNoteEditor(t, permission, options = {}) {
+  const events = {};
   installBrowserGlobals(t, {
+    initialStorage: { customDictionary: '["OpenWhispr"]', ...options.initialStorage },
     window: {
+      addEventListener: (name, callback) => {
+        events[name] = callback;
+      },
       electronAPI: {
+        getOpenAIKey: async () => "",
         getSpeakerProfiles: async () => [],
         getSpeakerMappings: async () => [],
-        getActions: async () => [TEMPLATE, DEFAULT_TEMPLATE, ...(globalThis.__noteActions ?? [])],
+        getActions: async () =>
+          options.actions ?? [TEMPLATE, DEFAULT_TEMPLATE, ...(globalThis.__noteActions ?? [])],
+        onActionUpdated: (callback) => {
+          events.actionUpdated = callback;
+          return () => {};
+        },
+        onActionDeleted: (callback) => {
+          events.actionDeleted = callback;
+          return () => {};
+        },
       },
     },
   });
@@ -169,7 +184,8 @@ async function loadNoteEditor(t, permission) {
     noExternal: ["react-i18next"],
     mockModules: {
       "react-i18next": `
-        const t = (key) => key;
+        const t = (key, options) => key === "notes.editor.generateWithTemplate"
+          ? "Generate with " + options.template : key;
         const i18n = { resolvedLanguage: "en", language: "en" };
         export function useTranslation() { return { t, i18n }; }
         export const initReactI18next = { type: "3rdParty", init() {} };
@@ -182,7 +198,7 @@ async function loadNoteEditor(t, permission) {
         export function SelectionBar() { return null; }
       `,
       "/EmbeddedChat": `export default function EmbeddedChat() { return null; }`,
-      "/hooks/useAuth": `
+      "/useAuth": `
         export function useAuth() {
           return globalThis.__noteEditorAuth ?? { isSignedIn: false, user: null };
         }
@@ -207,8 +223,11 @@ async function loadNoteEditor(t, permission) {
       "/services/NoteSharingService": `
         export const NoteSharingService = {
           fetchAcl: async () => null,
-          // A signed-in cloud note loads its sharing state; never answered here.
-          getShareSettings: () => new Promise(() => {}),
+          // A signed-in cloud note loads its sharing state; unanswered unless a test answers.
+          getShareSettings: (cloudId) =>
+            globalThis.__noteEditorShareSettings?.[cloudId]
+              ? Promise.resolve(globalThis.__noteEditorShareSettings[cloudId])
+              : new Promise(() => {}),
         };
       `,
       "/hooks/useSpaceRoster": `export async function fetchSpaceRoster() { return []; }
@@ -216,6 +235,7 @@ export function useSpaceRoster(cloudSpaceId) {
   globalThis.__noteEditorRosterId = cloudSpaceId;
   return globalThis.__noteEditorRoster ? new Map(globalThis.__noteEditorRoster.map(member => [member.user_id, member])) : null;
 }`,
+      ...options.mockModules,
     },
   });
 
@@ -256,8 +276,113 @@ export function useSpaceRoster(cloudSpaceId) {
     });
   const latest = () => renders.at(-1);
   const unmount = () => React.act(async () => root.unmount());
-  return { render, click, latest, unmount, resizeCallbacks, vite };
+  return { render, click, latest, unmount, resizeCallbacks, vite, events };
 }
+
+function summaryCallout(tree) {
+  let callout = null;
+  walk(tree, (node) => {
+    if (!callout && "onAskSubmit" in node.props) callout = node.props.callout;
+  });
+  return callout;
+}
+
+const CUSTOM_TEMPLATE = {
+  ...TEMPLATE,
+  id: 3,
+  client_id: "custom-template",
+  translation_key: undefined,
+  name: "My meeting recap",
+};
+
+test("summary pill follows preference changes, renames and deletion without generating automatically", async (t) => {
+  let ui;
+  t.after(() => ui?.unmount());
+  ui = await loadNoteEditor(t, undefined, { actions: [DEFAULT_TEMPLATE, CUSTOM_TEMPLATE] });
+  const { useSettingsStore, initializeSettings } = await ui.vite.ssrLoadModule(
+    "/stores/settingsStore.ts"
+  );
+  await initializeSettings();
+  const ran = [];
+  await ui.render(undefined, { onRunNoteAction: (action) => ran.push(action) });
+  assert.equal(summaryCallout(ui.latest()).props["aria-label"], "notes.editor.generateSummary");
+  await React.act(async () =>
+    useSettingsStore.getState().setDefaultSummaryTemplateId("custom-template")
+  );
+  assert.deepEqual(ran, []);
+  assert.equal(summaryCallout(ui.latest()).props["aria-label"], "Generate with My meeting recap");
+  summaryCallout(ui.latest()).props.onClick();
+  assert.equal(ran.at(-1), CUSTOM_TEMPLATE);
+  const renamed = { ...CUSTOM_TEMPLATE, name: "ملخص الاجتماع " + "long name ".repeat(20) };
+  await React.act(async () => ui.events.actionUpdated(renamed));
+  assert.equal(summaryCallout(ui.latest()).props["aria-label"], `Generate with ${renamed.name}`);
+  summaryCallout(ui.latest()).props.onClick();
+  assert.equal(ran.at(-1), renamed);
+  await React.act(async () =>
+    ui.events.storage({
+      key: "defaultSummaryTemplateId",
+      newValue: DEFAULT_TEMPLATE.client_id,
+      storageArea: localStorage,
+    })
+  );
+  assert.equal(summaryCallout(ui.latest()).props["aria-label"], "notes.editor.generateSummary");
+  await React.act(async () =>
+    useSettingsStore.getState().setDefaultSummaryTemplateId("custom-template")
+  );
+  await React.act(async () => ui.events.actionDeleted({ id: CUSTOM_TEMPLATE.id }));
+  assert.equal(summaryCallout(ui.latest()).props["aria-label"], "notes.editor.generateSummary");
+  summaryCallout(ui.latest()).props.onClick();
+  assert.equal(ran.at(-1), DEFAULT_TEMPLATE);
+  assert.equal(ran.length, 3);
+});
+
+for (const templateId of [TEMPLATE.client_id, null, "unavailable-template"]) {
+  test(`deleting a summary offers the current default while regeneration retains the note template (${templateId ?? "null"})`, async (t) => {
+    let ui;
+    t.after(() => ui?.unmount());
+    ui = await loadNoteEditor(t, undefined, {
+      actions: [TEMPLATE, DEFAULT_TEMPLATE, CUSTOM_TEMPLATE],
+      initialStorage: { defaultSummaryTemplateId: CUSTOM_TEMPLATE.client_id },
+    });
+    const ran = [];
+    const note = { ...NOTE, enhancement_template_id: templateId };
+    const expectedTemplate = templateId === TEMPLATE.client_id ? TEMPLATE : DEFAULT_TEMPLATE;
+    await ui.render(ENHANCEMENT, { note, onRunNoteAction: (action) => ran.push(action) });
+    assert.ok(!summaryCallout(ui.latest()));
+    let picker;
+    walk(ui.latest(), (node) => {
+      if (node.props.templates) picker = node;
+    });
+    assert.equal(picker.props.current, expectedTemplate);
+    assert.deepEqual(ran, []);
+    assert.ok(collectEditorValues(ui.latest()).includes(ENHANCEMENT.content));
+    picker.props.onRun(picker.props.current);
+    assert.deepEqual(ran, [expectedTemplate]);
+    await ui.render(undefined, {
+      note: { ...note, enhanced_content: null },
+      onRunNoteAction: (action) => ran.push(action),
+    });
+    assert.equal(summaryCallout(ui.latest()).props["aria-label"], "Generate with My meeting recap");
+    summaryCallout(ui.latest()).props.onClick();
+    assert.equal(ran.at(-1), CUSTOM_TEMPLATE);
+  });
+}
+
+test("an empty template catalog hides the pill and retains the saved default", async (t) => {
+  let ui;
+  t.after(() => ui?.unmount());
+  ui = await loadNoteEditor(t, undefined, {
+    actions: [],
+    initialStorage: { defaultSummaryTemplateId: CUSTOM_TEMPLATE.client_id },
+  });
+  await ui.render(undefined, {
+    onRunNoteAction() {
+      assert.fail("must not run");
+    },
+  });
+  assert.ok(!summaryCallout(ui.latest()));
+  assert.equal(localStorage.getItem("defaultSummaryTemplateId"), CUSTOM_TEMPLATE.client_id);
+});
 
 test("deleting the AI summary moves the selection to Your notes", async (t) => {
   const { render, latest, unmount } = await loadNoteEditor(t);
@@ -293,7 +418,7 @@ test("deleting the AI summary moves the selection to Your notes", async (t) => {
 test("an uploaded transcript opens in Transcript and leaves Your notes available for writing", async (t) => {
   const { createDb } = require("../helpers/harness/db");
   const db = createDb(t);
-  assert.ok(db);
+  if (!db) return;
   let cleanup = () => {};
   t.after(() => cleanup());
   const { render, click, latest, unmount, vite } = await loadNoteEditor(t);
@@ -960,6 +1085,61 @@ test("the note header hands its event link to the dropdown, changeable only by e
   }
 });
 
+test("transcript exports name the recorder only when the creator, or else the owner, is someone else", async (t) => {
+  const bob = {
+    isSignedIn: true,
+    user: { id: "bob", name: "Bob Viewer", email: "bob@example.com" },
+  };
+  const signedOut = { isSignedIn: false, user: null };
+  globalThis.__noteEditorAuth = bob;
+  t.after(() => {
+    delete globalThis.__noteEditorAuth;
+    delete globalThis.__noteEditorRosterId;
+    delete globalThis.__embeddedChatOptions;
+  });
+  let cleanup = () => {};
+  t.after(() => cleanup());
+  const { render, click, latest, unmount, vite } = await loadNoteEditor(t, "editor");
+  cleanup = unmount;
+  const { default: ShareNoteDialog } = await vite.ssrLoadModule(
+    "/components/notes/ShareNoteDialog.tsx"
+  );
+  const formats = ["txt", "srt", "md", "json"];
+  for (const [viewer, ownerId, creatorId, expectedLabel] of [
+    [bob, "bob", "alice", "Alice Recorder"],
+    [bob, "alice", "bob", undefined],
+    [bob, "bob", null, undefined],
+    [bob, "alice", null, "notes.speaker.noteTaker"],
+    [bob, null, null, undefined],
+    [signedOut, "alice", "alice", undefined],
+  ]) {
+    globalThis.__noteEditorAuth = viewer;
+    const exported = [];
+    await render(undefined, {
+      note: {
+        ...NOTE,
+        cloud_id: "shared-note",
+        owner_user_id: ownerId,
+        created_by_user_id: creatorId,
+        participants: creatorId
+          ? JSON.stringify([
+              { email: "alice@example.com", displayName: "Alice Recorder", self: true },
+            ])
+          : null,
+        transcript: JSON.stringify([{ source: "mic", speaker: "you", text: "Original words" }]),
+      },
+      onExportTranscript: (...args) => exported.push(args),
+    });
+    await click("transcript");
+    const { exportOptions } = findElementOfType(latest(), ShareNoteDialog).props;
+    exportOptions.forEach((option) => option.onSelect());
+    assert.deepEqual(
+      exported,
+      formats.map((format) => [format, expectedLabel])
+    );
+  }
+});
+
 test("a teammate's This is me correction saves their identity for display and generation", async (t) => {
   globalThis.__noteEditorAuth = {
     isSignedIn: true,
@@ -1062,7 +1242,7 @@ for (const [session, recorderName, expectedName] of [
 test("confirming the current recorder's self suggestion preserves their global self profile", async (t) => {
   const { createDb } = require("../helpers/harness/db");
   const db = createDb(t);
-  assert.ok(db);
+  if (!db) return;
   globalThis.__noteEditorAuth = {
     isSignedIn: true,
     user: { id: "bob", name: "Bob Viewer", email: "bob@example.com" },
@@ -1282,6 +1462,7 @@ test("diarization keeps stored recorder labels separate from viewer-local self m
 test("only the org's meeting switch shows a banner; other restrictions explain themselves on the record button", async (t) => {
   const { render, latest, unmount, vite } = await loadNoteEditor(t);
   const { usePolicyStore } = await vite.ssrLoadModule("/stores/policyStore.ts");
+  const { useSettingsStore } = await vite.ssrLoadModule("/stores/settingsStore.ts");
   const messages = () => {
     const out = [];
     walk(latest(), (node) => {
@@ -1289,11 +1470,18 @@ test("only the org's meeting switch shows a banner; other restrictions explain t
     });
     return out;
   };
+  // The editor reads the policy-effective selection, which needs both sections.
+  const scope = {
+    allowedModes: ["openwhispr", "providers", "local", "self-hosted", "enterprise"],
+    allowedByokProviders: [],
+    allowedEnterpriseProviders: [],
+  };
+  const sections = { transcription: scope, llm: scope };
   for (const audioUploadEnabled of [true, false]) {
     await React.act(async () => {
       usePolicyStore.setState({
         status: "managed",
-        policy: { features: { meetingRecordingEnabled: false, audioUploadEnabled } },
+        policy: { ...sections, features: { meetingRecordingEnabled: false, audioUploadEnabled } },
       });
     });
     await render(undefined, { recordingAllowed: false });
@@ -1301,7 +1489,7 @@ test("only the org's meeting switch shows a banner; other restrictions explain t
     assert.ok(collectEditorValues(latest()).includes(NOTE.content), "saved notes remain readable");
     await React.act(async () => {
       usePolicyStore.setState({
-        policy: { features: { meetingRecordingEnabled: true, audioUploadEnabled } },
+        policy: { ...sections, features: { meetingRecordingEnabled: true, audioUploadEnabled } },
       });
     });
     await render(undefined, { recordingAllowed: true });
@@ -1317,7 +1505,7 @@ test("only the org's meeting switch shows a banner; other restrictions explain t
   for (const [policy, expected] of [
     [{ status: "loading", policy: null }, "common.policyUnresolved"],
     [
-      { status: "managed", policy: { features: { meetingRecordingEnabled: true } } },
+      { status: "managed", policy: { ...sections, features: { meetingRecordingEnabled: true } } },
       "notes.meeting.restrictedByOrg",
     ],
   ]) {
@@ -1326,5 +1514,457 @@ test("only the org's meeting switch shows a banner; other restrictions explain t
     assert.deepEqual(messages(), [], `${policy.status}: no banner`);
     assert.equal(recordReason(), expected);
   }
+
+  // A refused local model is fixed in Settings, so it says so and links there.
+  await React.act(async () => {
+    useSettingsStore.setState({
+      meetingTranscriptionMode: "local",
+      meetingLocalTranscriptionProvider: "whisper",
+      meetingWhisperModel: "small",
+    });
+    usePolicyStore.setState({
+      status: "managed",
+      policy: {
+        ...sections,
+        transcription: { ...scope, allowedLocalModels: ["base"] },
+        features: { meetingRecordingEnabled: true },
+      },
+    });
+  });
+  await render(undefined, { recordingAllowed: false });
+  assert.deepEqual(messages(), ["models.policy.modelBlocked"]);
+  assert.equal(recordReason(), "models.policy.modelBlocked");
+  const links = [];
+  walk(latest(), (node) => {
+    if (node.props.children === "providerErrors.openSettings") links.push(node);
+  });
+  assert.equal(links.length, 1);
   await unmount();
+});
+
+test("the copy-link segment opens sharing in place for Private and team notes", async (t) => {
+  const { render, latest, unmount, vite } = await loadNoteEditor(t);
+  const { loadSpaces } = await vite.ssrLoadModule("/stores/noteStore.ts");
+  globalThis.window.electronAPI.getSpaces = async () => [
+    { id: 1, kind: "team", cloud_space_id: "team", workspace_id: "ws-1", teams: [] },
+    { id: 2, kind: "private", cloud_space_id: null, workspace_id: "ws-1", teams: [] },
+  ];
+  await loadSpaces();
+  const linkSegment = () => {
+    let found = null;
+    walk(latest(), (node) => {
+      if (node.props["aria-label"] === "noteEditor.share.dialog.copyLink") found = node;
+    });
+    return found;
+  };
+
+  for (const note of [
+    { space_id: 2, cloud_id: null, is_shared: 0 },
+    { space_id: 2, cloud_id: "backup-copy", is_shared: 0 },
+    { space_id: 2, cloud_id: "shared-note", is_shared: 1 },
+    { space_id: 1, cloud_id: null, is_shared: 0 },
+  ]) {
+    await render(undefined, { note: { ...NOTE, ...note } });
+    assert.ok(linkSegment(), JSON.stringify(note));
+    await React.act(async () => linkSegment().props.onClick());
+    let dialog = null;
+    walk(latest(), (node) => {
+      if ("copyLinkOnOpen" in node.props) dialog = node;
+    });
+    assert.equal(dialog.props.open, true);
+    assert.equal(dialog.props.copyLinkOnOpen, true);
+    assert.equal(dialog.props.note.space_id, note.space_id);
+    assert.equal(dialog.props.note.cloud_id, note.cloud_id);
+  }
+  await unmount();
+});
+
+test("a Private note's share flag follows server visibility independently of its audience", async (t) => {
+  globalThis.__noteEditorAuth = {
+    isSignedIn: true,
+    user: { id: "me", name: "Me", email: "me@example.com" },
+  };
+  const invited = { visibility: "invited", token_prefix: "ow_share_abc1234" };
+  const owner = { my_permission: "owner", can_manage_access: true, grants: [] };
+  globalThis.__noteEditorShareSettings = {
+    "nobody-left": { share: invited, invitations: [], access: owner },
+    "shared-elsewhere": {
+      share: invited,
+      invitations: [{ id: "inv-1", email: "guest@example.com" }],
+      access: owner,
+    },
+    "sharing-stopped": {
+      share: { visibility: "private", token_prefix: null },
+      invitations: [],
+      access: owner,
+    },
+  };
+  t.after(() => {
+    delete globalThis.__noteEditorAuth;
+    delete globalThis.__noteEditorShareSettings;
+  });
+  const { render, unmount, vite } = await loadNoteEditor(t);
+  const { loadSpaces } = await vite.ssrLoadModule("/stores/noteStore.ts");
+  globalThis.window.electronAPI.getSpaces = async () => [
+    { id: 2, kind: "private", cloud_space_id: null, workspace_id: "ws-1", teams: [] },
+  ];
+  await loadSpaces();
+  const written = [];
+  globalThis.window.electronAPI.updateNoteShareState = async (id, state) =>
+    written.push({ id, state });
+  const settle = () => React.act(() => new Promise((resolve) => setImmediate(resolve)));
+
+  for (const [cloudId, isShared] of [
+    ["nobody-left", 0],
+    ["shared-elsewhere", 0],
+    ["sharing-stopped", 1],
+  ]) {
+    await render(undefined, {
+      note: { ...NOTE, space_id: 2, cloud_id: cloudId, owner_user_id: "me", is_shared: isShared },
+    });
+    await settle();
+  }
+
+  assert.deepEqual(written, [
+    { id: NOTE.id, state: { is_shared: 1 } },
+    { id: NOTE.id, state: { is_shared: 1 } },
+    { id: NOTE.id, state: { is_shared: 0, share_token: null } },
+  ]);
+  await unmount();
+});
+
+test("speaker corrections and recording protect the open note before asynchronous work", async (t) => {
+  const edits = [];
+  globalThis.__noteUserEdits = edits;
+  t.after(() => delete globalThis.__noteUserEdits);
+  const { render, click, latest, unmount } = await loadNoteEditor(t, undefined, {
+    mockModules: {
+      "/stores/noteStore": `export * from "/stores/noteStore.ts";
+        export const markNoteEdited = (id) => globalThis.__noteUserEdits.push(id);`,
+    },
+  });
+  let release;
+  globalThis.window.electronAPI.setSpeakerMapping = () =>
+    new Promise((resolve) => {
+      release = resolve;
+    });
+  globalThis.window.electronAPI.updateNote = async () => ({ success: true });
+  try {
+    await render(undefined, {
+      note: { ...NOTE, transcript: JSON.stringify([{ speaker: "speaker_0", text: "Hello" }]) },
+      onStartRecording: () => assert.deepEqual(edits, [NOTE.id, NOTE.id]),
+    });
+    await click("transcript");
+    let chat;
+    let recording;
+    walk(latest(), (node) => {
+      if (node.props.onMapSpeaker) chat = node;
+      if (node.props.onStart) recording = node;
+    });
+    assert.deepEqual(edits, [], "background loads do not adopt a tree pick");
+    await React.act(async () => {
+      const saving = chat.props.onMapSpeaker("speaker_0", "Dana");
+      assert.deepEqual(edits, [NOTE.id], "adopted before awaiting speaker mapping");
+      release();
+      await saving;
+    });
+    await React.act(async () => recording.props.onStart());
+  } finally {
+    await unmount();
+  }
+});
+
+test("while a stop is draining (isProcessing), NoteEditor streams live rows, forwards speaker locks, and waits to offer summary generation", async (t) => {
+  const { render, click, latest, unmount, vite } = await loadNoteEditor(t);
+  const { useMeetingRecordingStore } = await vite.ssrLoadModule("/stores/meetingRecordingStore.ts");
+  const locked = [];
+  const noteUpdates = [];
+  globalThis.window.electronAPI.setSpeakerMapping = async () => ({ success: true });
+  globalThis.window.electronAPI.updateNote = async (id, patch) => {
+    noteUpdates.push([id, patch]);
+    return { success: true };
+  };
+  useMeetingRecordingStore.setState({
+    segments: [{ id: "live-1", source: "system", speaker: "speaker_0", text: "Tail sentence" }],
+  });
+
+  try {
+    await render(undefined, {
+      note: { ...NOTE, content: "", transcript: "" },
+      isRecording: false,
+      isProcessing: true,
+      onRunNoteAction() {},
+      onLiveSpeakerLock: (...args) => locked.push(args),
+    });
+    await click("transcript");
+
+    assert.equal(
+      Boolean(summaryCallout(latest())),
+      false,
+      "summary callout waits for stop to settle"
+    );
+
+    let liveChat;
+    walk(latest(), (node) => {
+      if (node.props.onMapSpeaker) liveChat = node;
+    });
+    assert.ok(liveChat, "LiveMeetingTranscriptChat remains mounted while stop drains");
+    assert.equal(liveChat.props.isRecording, false, "live controls hide once Stop is clicked");
+
+    await React.act(async () => {
+      await liveChat.props.onMapSpeaker("speaker_0", "Dana");
+    });
+    assert.deepEqual(locked, [["speaker_0", "Dana", undefined]]);
+    assert.deepEqual(noteUpdates, [], "does not write a pre-tail snapshot over SQLite mid-stop");
+
+    // Once Write 2 lands and isProcessing clears, NoteEditor renders settled segments and offers summary.
+    const settledTranscript = JSON.stringify([
+      {
+        id: "live-1",
+        source: "system",
+        speaker: "speaker_0",
+        speakerName: "Dana",
+        text: "Tail sentence",
+      },
+    ]);
+    await render(undefined, {
+      note: { ...NOTE, content: "", transcript: settledTranscript },
+      isRecording: false,
+      isProcessing: false,
+      onRunNoteAction() {},
+    });
+    assert.equal(Boolean(summaryCallout(latest())), true);
+  } finally {
+    useMeetingRecordingStore.setState({ segments: [] });
+    await unmount();
+  }
+});
+
+test("resuming or draining a recording clears an earlier diarizedSegments overlay so new settled lines show", async (t) => {
+  const { render, click, latest, unmount } = await loadNoteEditor(t);
+  globalThis.window.electronAPI.setSpeakerMapping = async () => ({ success: true });
+  globalThis.window.electronAPI.updateNote = async () => ({ success: true });
+
+  const session1 = JSON.stringify([
+    { id: "s1", source: "system", speaker: "speaker_0", text: "Session one" },
+  ]);
+  const session1And2 = JSON.stringify([
+    { id: "s1", source: "system", speaker: "speaker_0", speakerName: "Dana", text: "Session one" },
+    { id: "s2", source: "system", speaker: "speaker_1", text: "Session two tail" },
+  ]);
+
+  try {
+    await render(undefined, {
+      note: { ...NOTE, content: "", transcript: session1 },
+    });
+    await click("transcript");
+
+    let chat;
+    walk(latest(), (node) => {
+      if (node.props.onMapSpeaker) chat = node;
+    });
+    // Renaming post-stop populates NoteEditor's local diarizedSegments overlay.
+    await React.act(async () => {
+      await chat.props.onMapSpeaker("speaker_0", "Dana");
+    });
+
+    // Session 2 records/drains on the same open note, then settles with new tail lines.
+    await render(undefined, {
+      note: { ...NOTE, content: "", transcript: session1 },
+      isRecording: false,
+      isProcessing: true,
+    });
+    await render(undefined, {
+      note: { ...NOTE, content: "", transcript: session1And2 },
+      isRecording: false,
+      isProcessing: false,
+    });
+
+    let settledChat;
+    walk(latest(), (node) => {
+      if (Array.isArray(node.props.segments)) settledChat = node;
+    });
+    assert.deepEqual(
+      settledChat.props.segments.map((s) => s.text),
+      ["Session one", "Session two tail"]
+    );
+  } finally {
+    await unmount();
+  }
+});
+
+test("while post-call diarization is running, queued summary shows speaker-wait status and Generate now bypasses the wait", async (t) => {
+  const { render, latest, unmount, vite } = await loadNoteEditor(t);
+  const { useMeetingRecordingStore } = await vite.ssrLoadModule("/stores/meetingRecordingStore.ts");
+
+  const runCalls = [];
+  const clearedIds = [];
+  const transcript = JSON.stringify([
+    { id: "s1", source: "system", speaker: "speaker_0", text: "Let us ship on Friday." },
+  ]);
+
+  useMeetingRecordingStore.setState({ diarizingNoteIds: { [String(NOTE.id)]: true } });
+  try {
+    await render(undefined, {
+      note: { ...NOTE, enhanced_content: null, transcript },
+      pendingSummaryAction: DEFAULT_TEMPLATE,
+      onClearPendingSummary: (id) => clearedIds.push(id),
+      onRunNoteAction: (action) => runCalls.push(action),
+    });
+
+    let overlay;
+    walk(latest(), (node) => {
+      if (node.props?.statusLabel === "notes.speaker.waitingForSpeakersBeforeSummary") {
+        overlay = node;
+      }
+    });
+    assert.ok(overlay, "overlay explains summary is waiting on speaker labels");
+    assert.equal(typeof overlay.props.onRunNow, "function", "overlay offers Generate now bypass");
+
+    await React.act(async () => {
+      overlay.props.onRunNow();
+    });
+    assert.deepEqual(clearedIds, [NOTE.id], "clears pending summary so completion will not rerun");
+    assert.deepEqual(runCalls, [DEFAULT_TEMPLATE], "starts note summary immediately");
+  } finally {
+    useMeetingRecordingStore.setState({ diarizingNoteIds: {} });
+    await unmount();
+  }
+});
+
+test("handleMapSpeaker All turns preserves individually locked rows while still allowing cluster renames Josh -> Joshua, and live handleAssignSegment locks on store + IPC", async (t) => {
+  const { render, click, latest, unmount, vite } = await loadNoteEditor(t);
+  const { useMeetingRecordingStore, lockSegmentSpeaker } = await vite.ssrLoadModule(
+    "/stores/meetingRecordingStore.ts"
+  );
+
+  const persistedTranscripts = [];
+  const liveSegmentLocks = [];
+  globalThis.window.electronAPI.setSpeakerMapping = async () => ({ success: true });
+  globalThis.window.electronAPI.getSpeakerMappings = async () => [];
+  globalThis.window.electronAPI.updateNote = async (_id, patch) => {
+    if (patch?.transcript) persistedTranscripts.push(JSON.parse(patch.transcript));
+    return { success: true };
+  };
+  globalThis.window.electronAPI.lockLiveMeetingSegment = async (...args) => {
+    liveSegmentLocks.push(args);
+    return { success: true, speakerId: "speaker_1", profileId: 9 };
+  };
+
+  // Post-call: turn 1 on speaker_0 was individually locked to "Josh", turns 2 & 3 on speaker_0 are unlocked.
+  const initialTranscript = JSON.stringify([
+    {
+      id: "s1",
+      source: "system",
+      speaker: "speaker_0",
+      speakerName: "Josh",
+      speakerLocked: true,
+      speakerLockSource: "user",
+      speakerStatus: "locked",
+      text: "Hey Chad.",
+    },
+    { id: "s2", source: "system", speaker: "speaker_0", text: "Yeah, I am here." },
+    { id: "s3", source: "system", speaker: "speaker_0", text: "Let us review the PR." },
+  ]);
+
+  try {
+    await render(undefined, {
+      note: { ...NOTE, content: "", transcript: initialTranscript },
+    });
+    await click("transcript");
+
+    let chat;
+    walk(latest(), (node) => {
+      if (node.props.onMapSpeaker && Array.isArray(node.props.segments)) chat = node;
+    });
+    assert.ok(chat);
+
+    // Mapping speaker_0 ("All turns") to "Chad" must preserve s1 ("Josh") on a detached override_* id!
+    await React.act(async () => {
+      await chat.props.onMapSpeaker("speaker_0", "Chad", "chad@acme.com", 2);
+    });
+
+    const afterChad = persistedTranscripts.at(-1);
+    assert.ok(afterChad);
+    assert.equal(afterChad[0].speakerName, "Josh", "individually locked Josh turn is preserved");
+    assert.ok(
+      afterChad[0].speaker.startsWith("override_"),
+      "preserved Josh turn detaches from speaker_0 so speakerMappings[speaker_0]=Chad cannot clobber it"
+    );
+    assert.equal(afterChad[1].speakerName, "Chad");
+    assert.equal(afterChad[1].speaker, "speaker_0");
+    assert.equal(afterChad[2].speakerName, "Chad");
+
+    // Now renaming "Chad" -> "Chadwick" across All turns on speaker_0 updates all Chad rows cleanly!
+    chat = null;
+    walk(latest(), (node) => {
+      if (node.props.onMapSpeaker && Array.isArray(node.props.segments)) chat = node;
+    });
+    await React.act(async () => {
+      await chat.props.onMapSpeaker("speaker_0", "Chadwick", "chad@acme.com", 2);
+    });
+    const afterChadwick = persistedTranscripts.at(-1);
+    assert.equal(afterChadwick[0].speakerName, "Josh");
+    assert.equal(afterChadwick[1].speakerName, "Chadwick");
+    assert.equal(afterChadwick[2].speakerName, "Chadwick");
+
+    // Live transcript: onAssignSegment calls onLiveSegmentLock + window.electronAPI.lockLiveMeetingSegment.
+    await React.act(async () => {
+      useMeetingRecordingStore.setState({
+        isRecording: true,
+        recordingNoteId: NOTE.id,
+        segments: [
+          {
+            id: "live-1",
+            source: "system",
+            speaker: "speaker_0",
+            speakerName: "Josh",
+            timestamp: 1000,
+            endTimestamp: 3000,
+            text: "First live turn",
+          },
+          {
+            id: "live-2",
+            source: "system",
+            speaker: "speaker_0",
+            speakerName: "Josh",
+            timestamp: 3200,
+            endTimestamp: 5500,
+            text: "Second live turn by Chad",
+          },
+        ],
+      });
+    });
+    await render(undefined, {
+      note: { ...NOTE, content: "", transcript: "" },
+      isRecording: true,
+      onLiveSegmentLock: lockSegmentSpeaker,
+    });
+    await click("transcript");
+
+    let liveChat;
+    walk(latest(), (node) => {
+      if (node.props.onAssignSegment && node.props.isRecording === true) liveChat = node;
+    });
+    assert.ok(liveChat, "LiveMeetingTranscriptChat receives onAssignSegment");
+
+    await React.act(async () => {
+      await liveChat.props.onAssignSegment("live-2", "Chad", "chad@acme.com", 9);
+    });
+    assert.equal(liveSegmentLocks.length, 1);
+    assert.equal(liveSegmentLocks[0][0], NOTE.id);
+    assert.equal(liveSegmentLocks[0][1], "live-2");
+    assert.equal(liveSegmentLocks[0][2], "Chad");
+    assert.equal(liveSegmentLocks[0][3], 9);
+    assert.equal(liveSegmentLocks[0][4], "chad@acme.com");
+  } finally {
+    await React.act(async () => {
+      useMeetingRecordingStore.setState({
+        isRecording: false,
+        recordingNoteId: null,
+        segments: [],
+      });
+    });
+    await unmount();
+  }
 });

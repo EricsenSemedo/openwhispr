@@ -33,23 +33,22 @@ const MOCKS = {
       globalThis.__editorProps = props;
       return null;
     }`,
-  "./SpacesTree": `export default () => null;`,
+  "./SpacesTree": `export default (props) => { globalThis.__treeProps = props; return null; };`,
   "/overview/ContainerOverview": `export const ContainerOverview = () => null;`,
   "./NotesStructureIntroDialog": `export default () => null;`,
   "./ActionManagerDialog": `export default () => null;`,
   "./AddNotesToFolderDialog": `export default () => null;`,
-  "./NotesOnboarding": `export default () => null;`,
   "/hooks/useActionProcessing": `
     export const useActionProcessing = () => ({ state: "idle", actionName: null, runAction(...args) { globalThis.__noteActionCalls?.push(args); } });
   `,
   "/stores/actionStore": `export const getActionName = (action) => action.name;`,
-  "/hooks/useNotesOnboarding": `
-    export const useNotesOnboarding = () => ({ isComplete: true, complete() {} });
-  `,
   "/hooks/useTeamSpacesCapability": `export const useTeamSpacesCapability = () => false;`,
-  "/hooks/useAuth": `export const useAuth = () => ({ isSignedIn: false, user: globalThis.__user ?? null });`,
+  "/useAuth": `export const useAuth = () => ({ isLoaded: true, isSignedIn: false, user: globalThis.__user ?? null });`,
   "/hooks/useSpaceRoster": `
     export const fetchSpaceRoster = async () => globalThis.__roster ?? [];
+  `,
+  "/stores/deviceNotesStore": `
+    export const useDeviceNotesStore = (select) => select({ viewNoteId: null });
   `,
   "/stores/noteStore": `
     const note = () => globalThis.__note;
@@ -69,11 +68,13 @@ const MOCKS = {
     export const revealContainer = () => {};
     export const createFolder = async () => ({ success: false });
     export const getNoteFromStore = () => note();
+    export const markNoteEdited = (id) => globalThis.__editedNotes?.push(id);
   `,
 };
 
 async function mountView(t, updateNote) {
   const calls = [];
+  const listeners = {};
   let root;
   t.after(async () => {
     if (root) await React.act(async () => root.unmount());
@@ -92,6 +93,7 @@ async function mountView(t, updateNote) {
         discardNoteUndo: async (...args) => calls.push(["discard", ...args]),
       },
       setTimeout: (fn, ms) => setTimeout(fn, ms),
+      addEventListener: (type, listener) => (listeners[type] = listener),
     },
   });
   const container = installHostDom(t);
@@ -108,6 +110,7 @@ async function mountView(t, updateNote) {
   // Re-renders with the store's current note (globalThis.__note).
   Object.defineProperty(calls, "rerender", { value: render });
   Object.defineProperty(calls, "vite", { value: vite });
+  Object.defineProperty(calls, "listeners", { value: listeners });
   return calls;
 }
 
@@ -118,6 +121,8 @@ const saves = (calls) => calls.filter(([kind]) => kind === "save");
 // editor's delayed save: an Undo clicked in that second would restore the
 // assistant's previous text over what the user just typed.
 test("editing either document retires the assistant's Undo before the delayed save", async (t) => {
+  globalThis.__editedNotes = [];
+  t.after(() => delete globalThis.__editedNotes);
   const calls = await mountView(t);
 
   await React.act(async () => globalThis.__editorProps.onContentChange(NOTE.id, "Typed"));
@@ -127,6 +132,8 @@ test("editing either document retires the assistant's Undo before the delayed sa
   );
   assert.deepEqual(calls.at(-1), ["discard", NOTE.id]);
   assert.equal(saves(calls).length, 0);
+  // The note store hears of the edit too: a note the tree picked is the user's once edited (D46).
+  assert.deepEqual(globalThis.__editedNotes, [NOTE.id, NOTE.id]);
 });
 
 // Keep on the conflict banner saves the draft first: a delayed save landing
@@ -148,6 +155,58 @@ test("a flush that fails rejects and leaves the edits pending", async (t) => {
   await assert.rejects(globalThis.__editorProps.onFlushPendingSaves(NOTE.id), /Note not found/);
   await React.act(() => settle(1100));
   assert.equal(saves(calls).length, 2, "the delayed save still runs");
+});
+
+// Main waits for this at quit, which ends in app.exit and so never unmounts the view.
+test("quitting saves the edits still waiting, and resolves once they are written", async (t) => {
+  let written = 0;
+  const calls = await mountView(t, async () => {
+    await settle(20);
+    written++;
+    return { success: true };
+  });
+
+  await React.act(async () => globalThis.__editorProps.onContentChange(NOTE.id, "Last words"));
+  await React.act(async () =>
+    globalThis.__editorProps.enhancement.onChange(NOTE.id, "Last summary")
+  );
+  await globalThis.window.savePendingNoteEdits();
+  assert.deepEqual(saves(calls), [
+    [
+      "save",
+      NOTE.id,
+      { title: "Standup", content: "Last words", enhanced_content: "Last summary" },
+    ],
+  ]);
+  assert.equal(written, 1);
+});
+
+// The delayed save may have just started, or be saving a vanished note's text as a copy.
+test("quitting waits for a save that is already running", async (t) => {
+  let finish;
+  const calls = await mountView(t, () => new Promise((resolve) => (finish = resolve)));
+
+  await React.act(async () => globalThis.__editorProps.onContentChange(NOTE.id, "Last words"));
+  await React.act(() => settle(1100));
+  assert.equal(saves(calls).length, 1, "the delayed save has started");
+  let done = false;
+  const quit = globalThis.window.savePendingNoteEdits().then(() => (done = true));
+  await settle(20);
+  assert.equal(done, false);
+  await React.act(async () => {
+    finish({ success: true });
+    await quit;
+  });
+  assert.equal(saves(calls).length, 1);
+});
+
+test("a reload or an update install saves the edits still waiting", async (t) => {
+  const calls = await mountView(t);
+
+  await React.act(async () => globalThis.__editorProps.onContentChange(NOTE.id, "Last words"));
+  // Electron takes a returned value as refusing the unload.
+  assert.equal(calls.listeners.beforeunload(), undefined);
+  assert.equal(saves(calls).length, 1);
 });
 
 // A pull or ack can apply a clear made elsewhere while a title save waits.
@@ -316,6 +375,36 @@ async function runSummaryOn(t, note, speakerMappings = [], { user, spaces, roste
   const [, input, , options] = globalThis.__noteActionCalls[0];
   return { input, options };
 }
+
+test("a calendar-linked summary preserves named titles and only regenerates placeholders", async (t) => {
+  const calls = await mountView(t);
+  const event = { id: "calendar-title-regression", summary: "Weekly Team Sync" };
+  globalThis.window.electronAPI.gcalGetEvent = async () => ({ success: true, event });
+  globalThis.__noteActionCalls = [];
+  t.after(() => {
+    delete globalThis.__noteActionCalls;
+  });
+
+  for (const [title, allowTitleGeneration] of [
+    ["Weekly Team Sync", false],
+    ["My renamed meeting", false],
+    ["New note", true],
+    ["Untitled Note", true],
+    ["", true],
+  ]) {
+    globalThis.__note = { ...NOTE, title, calendar_event_id: event.id };
+    await calls.rerender();
+    // The old rule only renamed the note after its linked event had loaded.
+    assert.equal(globalThis.__editorProps.linkedEvent?.summary, event.summary);
+    globalThis.__noteActionCalls.length = 0;
+    await React.act(async () => {
+      await globalThis.__editorProps.onRunNoteAction(AI_SUMMARY);
+    });
+    assert.equal(globalThis.__noteActionCalls.length, 1);
+    const [, , , options] = globalThis.__noteActionCalls[0];
+    assert.equal(options.allowTitleGeneration, allowTitleGeneration, title);
+  }
+});
 
 test("a transcript stored as plain text runs as one, with the user and the invitees for owner mentions", async (t) => {
   const transcript = "Alice, can you fix the build by Friday? Sure, I'll do it.";
@@ -536,4 +625,21 @@ test("an upload whose transcript is the note's text runs as a plain transcript",
   assert.equal(input, `## Meeting Transcript\n${content}`, "not the user's own notes");
   assert.deepEqual(options.material, { notes: "", meetingContext: "", transcript: content });
   assert.deepEqual(options.knownPeople, [{ name: "Sam Rivera", email: "sam@example.com" }]);
+});
+
+test("the tree copy flush writes all pending title, text and summary edits", async (t) => {
+  const calls = await mountView(t);
+  await React.act(async () => globalThis.__editorProps.onTitleChange(NOTE.id, "Latest title"));
+  await React.act(async () => globalThis.__editorProps.onContentChange(NOTE.id, "Latest text"));
+  await React.act(async () =>
+    globalThis.__editorProps.enhancement.onChange(NOTE.id, "Latest summary")
+  );
+  await React.act(async () => globalThis.__treeProps.onFlushPendingSaves(NOTE.id));
+  assert.deepEqual(saves(calls), [
+    [
+      "save",
+      NOTE.id,
+      { title: "Latest title", content: "Latest text", enhanced_content: "Latest summary" },
+    ],
+  ]);
 });

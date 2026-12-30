@@ -5,6 +5,7 @@ import { Text } from '@/components/ui/Text';
 import { SystemIcon } from '@/components/ui/SystemIcon';
 import { TabScreenHeader } from '@/components/ui/TabScreenHeader';
 import { GlassIconButton } from '@/components/ui/GlassIconButton';
+import { AccountAvatarButton } from '@/components/ui/AccountAvatarButton';
 import { ChatComposerNotice } from '@/components/chat/ChatComposerNotice';
 import { ChatInputBar } from '@/components/chat/ChatInputBar';
 import { ChatSuggestionChips } from '@/components/chat/ChatSuggestionChips';
@@ -40,14 +41,18 @@ const SUGGESTION_EVENT_POOL = 50;
 
 const loadSuggestions = (): ChatSuggestion[] => {
   const now = new Date();
-  const { accounts } = useGoogleCalendarStore.getState();
-  const events = getMeetingCalendarEventSuggestions(
-    accounts,
-    calendarRepository,
-    now,
-    SUGGESTION_EVENT_POOL,
-  );
-  return buildChatSuggestions({ events, now });
+  try {
+    const { accounts } = useGoogleCalendarStore.getState();
+    const events = getMeetingCalendarEventSuggestions(
+      accounts,
+      calendarRepository,
+      now,
+      SUGGESTION_EVENT_POOL,
+    );
+    return buildChatSuggestions({ events, now });
+  } catch {
+    return buildChatSuggestions({ events: [], now });
+  }
 };
 
 const pushConversation = (conversationId: string): void => {
@@ -55,6 +60,11 @@ const pushConversation = (conversationId: string): void => {
 };
 
 export function ChatHomeScreen(): React.JSX.Element {
+  const revision = useGoogleCalendarStore((s) => s.accountRevision);
+  return <ChatHome key={revision} revision={revision} />;
+}
+
+function ChatHome({ revision }: { revision: number }): React.JSX.Element {
   const [draft, setDraft] = useState('');
   // Read up front, so a meeting to prep for doesn't shift the row in after the first frame.
   const [suggestions, setSuggestions] = useState(loadSuggestions);
@@ -135,6 +145,7 @@ export function ChatHomeScreen(): React.JSX.Element {
   const ask = (question: string, clearDraft: boolean): void => {
     if (!question.trim() || busy) return;
     gate((allowCloudFallback) => {
+      if (useGoogleCalendarStore.getState().accountRevision !== revision) return;
       const result = useChatStore
         .getState()
         .send(question, { conversationId: null, allowCloudFallback });
@@ -147,14 +158,16 @@ export function ChatHomeScreen(): React.JSX.Element {
   return (
     <View className="flex-1 bg-systemBackground">
       <TabScreenHeader
-        title="Chat"
         right={
-          <GlassIconButton
-            accessibilityLabel="All chats"
-            onPress={() => runIfVoiceIdle(() => router.push(CHAT_HISTORY_ROUTE))}
-          >
-            <SystemIcon name="clock.arrow.circlepath" mdName="History" size={18} color="brand" />
-          </GlassIconButton>
+          <View className="flex-row items-center gap-2.5">
+            <GlassIconButton
+              accessibilityLabel="All chats"
+              onPress={() => runIfVoiceIdle(() => router.push(CHAT_HISTORY_ROUTE))}
+            >
+              <SystemIcon name="clock.arrow.circlepath" mdName="History" size={18} color="label" />
+            </GlassIconButton>
+            <AccountAvatarButton />
+          </View>
         }
       />
 
@@ -180,7 +193,6 @@ export function ChatHomeScreen(): React.JSX.Element {
             onChangeText={setDraft}
             placeholder="Summarize my meetings this week"
             inputLabel="Ask anything"
-            tall
             busy={busy}
             canStop={transcribingHere}
             disabled={false}

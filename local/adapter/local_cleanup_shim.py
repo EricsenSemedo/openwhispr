@@ -722,12 +722,43 @@ class QuietServer(ThreadingHTTPServer):
             return
         super().handle_error(request, client_address)
 
+    # serve_forever calls this on every pass (each request, or every 0.5 s when
+    # idle). Each request runs in its own thread, so a long dictation never
+    # stops the count.
+    beats = 0
+
+    def service_actions(self):
+        super().service_actions()
+        self.beats += 1
+
+
+def watch_accept_loop(server, interval=5.0, misses=6, stop=os._exit):
+    """Leave when the accept loop is stuck, so the supervisor starts a new copy.
+
+    On 2026-12-30 the PC ran out of memory. Python 3.12 waits forever for a new
+    thread that died before it started, so the adapter kept its port, answered
+    nothing, and every dictation failed. The supervisor restarts only processes
+    that exit. Counting checks instead of clock time keeps a sleeping PC from
+    looking stuck."""
+    last, still = server.beats, 0
+    while still < misses:
+        time.sleep(interval)
+        if server.beats == last:
+            still += 1
+        else:
+            last, still = server.beats, 0
+    try:
+        print('Adapter stopped accepting requests; leaving so the supervisor restarts it', flush=True)
+    finally:
+        stop(3)
+
 
 def main(port=18765):
     server=QuietServer(('127.0.0.1',port),LocalCleanupShim)
     server.daemon_threads=True
     settings = options()
     start_phone_link(settings)
+    threading.Thread(target=watch_accept_loop, args=(server,), name='watchdog', daemon=True).start()
     if settings.get('contextAwareness') is True:
         threading.Thread(target=flow_context.capture, daemon=True).start()  # warm UI Automation
     print(f'Local ASR plus dictation cleanup listening on 127.0.0.1:{port}',flush=True)

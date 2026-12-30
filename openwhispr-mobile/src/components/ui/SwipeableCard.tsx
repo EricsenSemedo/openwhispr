@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, StyleSheet, Pressable, Dimensions } from 'react-native';
+import { View, StyleSheet, Pressable, useWindowDimensions } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   useSharedValue,
@@ -10,8 +10,8 @@ import Animated, {
   Extrapolation,
   Easing,
 } from 'react-native-reanimated';
-import { Trash2, FolderInput } from 'lucide-react-native';
-import { iosColor } from '@/config/colors';
+import { SystemIcon } from '@/components/ui/SystemIcon';
+import { useThemePalette } from '@/hooks/useThemePalette';
 
 /** Slides the row back to rest; call it when the user backs out of a delete. */
 export type RestoreRow = () => void;
@@ -35,7 +35,6 @@ interface SwipeableCardProps {
 }
 
 const ACTION_WIDTH = 56;
-const SCREEN_WIDTH = Dimensions.get('window').width;
 
 export function SwipeableCard({
   children,
@@ -44,6 +43,9 @@ export function SwipeableCard({
   inset = false,
   cardBackground,
 }: SwipeableCardProps) {
+  // Read live: the window resizes when an iPhone Duo folds or unfolds, and in iPad multitasking.
+  const { width: windowWidth } = useWindowDimensions();
+  const { palette } = useThemePalette();
   const revealWidth = onMove ? ACTION_WIDTH * 2 : ACTION_WIDTH;
   const snapThreshold = -revealWidth * 0.5;
 
@@ -101,7 +103,7 @@ export function SwipeableCard({
 
   const handleDeletePress = () => {
     translateX.value = withTiming(
-      -SCREEN_WIDTH,
+      -windowWidth,
       { duration: 250, easing: Easing.in(Easing.cubic) },
       () => {
         runOnJS(requestDelete)();
@@ -115,8 +117,8 @@ export function SwipeableCard({
       duration: 200,
       easing: Easing.out(Easing.cubic),
     });
-    runOnJS(updateRevealedState)(false);
-    runOnJS(onMove)();
+    updateRevealedState(false);
+    onMove();
   };
 
   const pressIn = (scale: typeof deleteScale) => () => {
@@ -168,7 +170,7 @@ export function SwipeableCard({
             hitSlop={8}
           >
             <Animated.View style={moveScaleStyle}>
-              <FolderInput size={22} color={iosColor('link')} />
+              <SystemIcon name="folder" mdName="FolderInput" size={20} color="brandText" />
             </Animated.View>
           </Pressable>
         )}
@@ -182,7 +184,7 @@ export function SwipeableCard({
           hitSlop={8}
         >
           <Animated.View style={deleteScaleStyle}>
-            <Trash2 size={22} color={iosColor('systemRed')} />
+            <SystemIcon name="trash" mdName="Trash2" size={20} color="systemRed" />
           </Animated.View>
         </Pressable>
       </Animated.View>
@@ -194,10 +196,7 @@ export function SwipeableCard({
             styles.card,
             {
               backgroundColor:
-                cardBackground ??
-                (inset
-                  ? iosColor('secondarySystemGroupedBackground')
-                  : iosColor('systemBackground')),
+                cardBackground ?? (inset ? palette.surfacePrimary : palette.surfaceSecondary),
             },
             animatedStyle,
           ]}
@@ -213,6 +212,7 @@ const styles = StyleSheet.create({
   container: {
     position: 'relative',
     marginBottom: 4,
+    overflow: 'hidden',
   },
   containerInset: {
     marginBottom: 0,

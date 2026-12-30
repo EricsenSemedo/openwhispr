@@ -3,6 +3,9 @@ const assert = require("node:assert/strict");
 const Module = require("node:module");
 const { EventEmitter } = require("node:events");
 const childProcess = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const fakeClipboard = {
   text: "",
@@ -77,9 +80,12 @@ const originalLoad = Module._load;
 function loadClipboardManager({
   spawn,
   spawnSync,
+  fsOverrides,
   cosmicAppId,
   accessibility = true,
+  postEventAccess,
   realModifierWait = false,
+  realUinputAccess = false,
 } = {}) {
   delete require.cache[clipboardModulePath];
 
@@ -87,10 +93,19 @@ function loadClipboardManager({
     if (request === "electron") {
       return {
         clipboard: fakeClipboard,
+        nativeImage: {
+          createFromBuffer: (buf) => ({
+            isEmpty: () => !Buffer.isBuffer(buf) || buf.length === 0,
+            toPNG: () => buf,
+          }),
+        },
         systemPreferences: {
           isTrustedAccessibilityClient: () => accessibility,
         },
       };
+    }
+    if (request === "./settingsWindowState" && postEventAccess) {
+      return { queryPostEventAccess: postEventAccess };
     }
     if (request === "./cosmicToplevel" && cosmicAppId !== undefined) {
       return { getCosmicActiveAppId: async () => cosmicAppId };
@@ -98,11 +113,18 @@ function loadClipboardManager({
     if (request === "child_process" && (spawn || spawnSync)) {
       return { ...childProcess, ...(spawn && { spawn }), ...(spawnSync && { spawnSync }) };
     }
+    if (request === "fs" && fsOverrides) {
+      return { ...fs, ...fsOverrides };
+    }
     return originalLoad.call(this, request, parent, isMain);
   };
 
   try {
     const LoadedClipboardManager = require("../../src/helpers/clipboard");
+    if (!realUinputAccess) {
+      // Dispatch tests mock the helper, so host permissions must not choose the path.
+      LoadedClipboardManager.prototype._canAccessUinput = () => true;
+    }
     if (!realModifierWait) {
       LoadedClipboardManager.prototype._awaitModifierRelease = async () => ({
         state: "released",
@@ -156,8 +178,8 @@ function createSpawn(calls, exitCodes, { stdout = [] } = {}) {
 }
 
 function createSpawnSync(calls) {
-  return function mockedSpawnSync(command, args = []) {
-    calls.push({ command, args });
+  return function mockedSpawnSync(command, args = [], options = {}) {
+    calls.push({ command, args, input: options.input });
     return { status: 0, stdout: Buffer.from("") };
   };
 }
@@ -166,16 +188,22 @@ async function withWaylandEnvironment(desktop, callback) {
   const previous = {
     XDG_SESSION_TYPE: process.env.XDG_SESSION_TYPE,
     XDG_CURRENT_DESKTOP: process.env.XDG_CURRENT_DESKTOP,
+    XDG_SESSION_DESKTOP: process.env.XDG_SESSION_DESKTOP,
+    DESKTOP_SESSION: process.env.DESKTOP_SESSION,
     WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
     HYPRLAND_INSTANCE_SIGNATURE: process.env.HYPRLAND_INSTANCE_SIGNATURE,
+    SWAYSOCK: process.env.SWAYSOCK,
     DISPLAY: process.env.DISPLAY,
   };
   process.env.XDG_SESSION_TYPE = "wayland";
   process.env.XDG_CURRENT_DESKTOP = desktop;
+  process.env.XDG_SESSION_DESKTOP = desktop;
+  process.env.DESKTOP_SESSION = desktop;
   process.env.WAYLAND_DISPLAY = "wayland-1";
   delete process.env.DISPLAY;
   if (desktop === "Hyprland") process.env.HYPRLAND_INSTANCE_SIGNATURE = "test";
   else delete process.env.HYPRLAND_INSTANCE_SIGNATURE;
+  delete process.env.SWAYSOCK;
   try {
     return await callback();
   } finally {
@@ -184,6 +212,15 @@ async function withWaylandEnvironment(desktop, callback) {
       else process.env[key] = value;
     }
   }
+}
+
+function withX11Environment(callback) {
+  return withWaylandEnvironment("", () => {
+    process.env.XDG_SESSION_TYPE = "x11";
+    delete process.env.WAYLAND_DISPLAY;
+    process.env.DISPLAY = ":0";
+    return callback();
+  });
 }
 
 function resetClipboard({
@@ -201,6 +238,341 @@ function resetClipboard({
   fakeClipboard.buffers = {};
   fakeClipboard.writes = [];
 }
+
+for (const [label, platform, backend, expectedDispatches] of [
+  ["macOS permission check", "darwin", "permission", 0],
+  ["macOS dispatch delay", "darwin", "osascript", 0],
+  ["macOS retry delay", "darwin", "retry", 1],
+  ["Windows fast-paste delay", "win32", "fast", 0],
+  ["Windows fallback delay", "win32", "fallback", 1],
+  ["Windows PowerShell delay", "win32", "powershell", 0],
+  ["Linux modifier wait", "linux", "modifiers", 0],
+  ["Linux tool delay", "linux", "xdotool", 0],
+  ["Linux fallback delay", "linux", "fallback", 1],
+]) {
+  test(`caret cancellation during ${label} stops pending input and restores its clipboard`, async (t) => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: platform });
+    t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+    const calls = [];
+    let cancel;
+    const failingFirst = ["retry", "fallback"].includes(backend);
+    const spawn = createSpawn(calls, failingFirst ? [platform === "darwin" ? 3 : 1] : []);
+    const Manager = loadClipboardManager({
+      spawn: (...args) => {
+        const child = spawn(...args);
+        if (failingFirst && calls.length === 1) setTimeout(() => cancel(), 0);
+        return child;
+      },
+      spawnSync: createSpawnSync([]),
+    });
+    const clipboardManager = new Manager();
+    clipboardManager.resolveFastPasteBinary = () =>
+      backend === "retry" ? "/mock/mac-paste" : null;
+    clipboardManager.resolveWindowsFastPasteBinary = () =>
+      ["fast", "fallback"].includes(backend) ? "/mock/windows-paste" : null;
+    clipboardManager.resolveLinuxFastPasteBinary = () =>
+      backend === "fallback" ? "/mock/linux-paste" : null;
+    clipboardManager.commandExists = (command) => command === "xdotool";
+    clipboardManager._isWayland = () => false;
+    let finishWait;
+    if (["permission", "modifiers"].includes(backend)) {
+      const wait = new Promise((resolve) => (finishWait = resolve));
+      if (backend === "permission") clipboardManager.checkAccessibilityPermissions = () => wait;
+      else clipboardManager._awaitModifierRelease = () => wait;
+    }
+    const SelectionManager = require("../../src/helpers/selectionManager");
+    const manager = new SelectionManager({ clipboardManager, textEditMonitor: {}, platform });
+    manager.sessions.set("pending-dispatch", {
+      kind: "caret",
+      target: { kind: "win-hwnd", id: "123" },
+      expiresAt: Date.now() + 10000,
+    });
+    manager._readCurrentSelection = async () => ({ status: "editable" });
+    manager._isCapturedCaretTarget = async () => true;
+    cancel = () => manager.cancelSelectionEdit("pending-dispatch");
+    resetClipboard({
+      text: "original",
+      html: "<b>original</b>",
+      formats: ["text/plain", "text/html"],
+    });
+    const delivery = manager.pasteAtCapturedTarget("pending-dispatch", "Cancelled answer");
+    if (!failingFirst) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      cancel();
+      finishWait?.(backend === "permission" ? true : { state: "released", waitedMs: 500 });
+    }
+    const result = await delivery;
+    assert.deepEqual(result, { success: false, code: "cancelled" });
+    assert.equal(calls.length, expectedDispatches, "no pending or fallback input is dispatched");
+    assert.equal(fakeClipboard.text, "original");
+    assert.equal(fakeClipboard.html, "<b>original</b>");
+  });
+}
+
+test("a cancelled caret dispatch preserves clipboard text copied during its permission wait", async (t) => {
+  withDarwin(t);
+  const calls = [];
+  const Manager = loadClipboardManager({ spawn: createSuccessfulSpawn(calls) });
+  const manager = new Manager();
+  manager.resolveFastPasteBinary = () => null;
+  let releasePermissions;
+  manager.checkAccessibilityPermissions = () =>
+    new Promise((resolve) => (releasePermissions = resolve));
+  let cancelled = false;
+  resetClipboard({ text: "original" });
+  const pending = manager._pasteText("Cancelled answer", { isCancelled: () => cancelled });
+  fakeClipboard.writeText("copied meanwhile");
+  cancelled = true;
+  releasePermissions(true);
+  const result = await pending;
+  await result.restoreComplete;
+  assert.equal(result.reason, "cancelled");
+  assert.deepEqual(calls, []);
+  assert.equal(fakeClipboard.text, "copied meanwhile");
+});
+
+test("cancelled Wayland input preserves a newer native clipboard when XWayland is stale", async (t) => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux" });
+  t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+  const Manager = loadClipboardManager();
+  const manager = new Manager();
+  manager.resolveLinuxFastPasteBinary = () => null;
+  manager.commandExists = () => false;
+  let nativeClipboard = "original";
+  manager._readWaylandClipboardText = () => nativeClipboard;
+  manager._writeClipboardWayland = (text) => {
+    nativeClipboard = text;
+    fakeClipboard.writeText(text);
+    return true;
+  };
+  manager._readPrimarySelection = () => "original primary";
+  manager._writePrimarySelection = () => true;
+  let releaseModifiers;
+  manager._awaitModifierRelease = () => new Promise((resolve) => (releaseModifiers = resolve));
+  let cancelled = false;
+  resetClipboard({ text: "original" });
+  await withWaylandEnvironment("niri", async () => {
+    const pending = manager._pasteText("Cancelled answer", { isCancelled: () => cancelled });
+    nativeClipboard = "copied in a native app";
+    assert.equal(fakeClipboard.text, "Cancelled answer");
+    cancelled = true;
+    releaseModifiers({ state: "released", waitedMs: 100 });
+    const result = await pending;
+    await result.restoreComplete;
+    assert.equal(result.reason, "cancelled");
+    assert.equal(nativeClipboard, "copied in a native app");
+  });
+});
+
+for (const userChangedPrimary of [false, true]) {
+  test(`cancelled Linux input restores only its own primary selection (user changed: ${userChangedPrimary})`, async (t) => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+    const calls = [];
+    const Manager = loadClipboardManager({ spawn: createSuccessfulSpawn(calls) });
+    const manager = new Manager();
+    manager.resolveLinuxFastPasteBinary = () => null;
+    manager.commandExists = () => false;
+    let primary = "original primary";
+    manager._readPrimarySelection = () => primary;
+    manager._writePrimarySelection = (text) => {
+      primary = text;
+      return false;
+    };
+    let releaseModifiers;
+    manager._awaitModifierRelease = () => new Promise((resolve) => (releaseModifiers = resolve));
+    let cancelled = false;
+    resetClipboard({ text: "original clipboard" });
+    const pending = manager._pasteText("Cancelled answer", { isCancelled: () => cancelled });
+    assert.equal(primary, "Cancelled answer");
+    if (userChangedPrimary) primary = "selected meanwhile";
+    cancelled = true;
+    releaseModifiers({ state: "released", waitedMs: 100 });
+    const result = await pending;
+    await result.restoreComplete;
+    assert.equal(result.reason, "cancelled");
+    assert.deepEqual(calls, []);
+    assert.equal(fakeClipboard.text, "original clipboard");
+    assert.equal(primary, userChangedPrimary ? "selected meanwhile" : "original primary");
+  });
+}
+
+for (const startedPosting of [false, true]) {
+  test(`portal caret cancellation closes stdin and preserves committed input (posting: ${startedPosting})`, async (t) => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+    let portal;
+    let inputClosed = false;
+    const dispatched = [];
+    const Manager = loadClipboardManager({
+      spawnSync: () => ({ status: 0, stdout: Buffer.from("portal-cancel-v1 portal-approval-v1") }),
+      spawn: () => {
+        portal = new EventEmitter();
+        portal.stdout = new EventEmitter();
+        portal.stderr = new EventEmitter();
+        portal.stdin = {
+          on() {},
+          end() {
+            inputClosed = true;
+          },
+        };
+        portal.kill = () => assert.fail("portal cancellation must not interrupt a key chord");
+        return portal;
+      },
+    });
+    const clipboardManager = new Manager();
+    clipboardManager.resolveLinuxFastPasteBinary = () => "/mock/linux-paste";
+    clipboardManager.commandExists = () => false;
+    clipboardManager._detectKdeWindowInfo = () => ({ windowClass: "gedit", pid: null });
+    clipboardManager._readPortalToken = () => null;
+    clipboardManager._canAccessUinput = () => false;
+    clipboardManager._writeClipboardWayland = (text) => {
+      fakeClipboard.writeText(text);
+      return true;
+    };
+    clipboardManager._readWaylandClipboardText = () => fakeClipboard.text;
+    clipboardManager._readPrimarySelection = () => "";
+    clipboardManager._writePrimarySelection = () => true;
+    const SelectionManager = require("../../src/helpers/selectionManager");
+    const manager = new SelectionManager({
+      clipboardManager,
+      textEditMonitor: {},
+      platform: "linux",
+    });
+    manager.sessions.set("portal-caret", {
+      kind: "caret",
+      target: { kind: "atspi-pid", id: "123" },
+      expiresAt: Date.now() + 10000,
+    });
+    manager._readCurrentSelection = async () => ({ status: "editable" });
+    manager._isCapturedCaretTarget = async () => true;
+    resetClipboard({ text: "original" });
+    await withWaylandEnvironment("KDE", async () => {
+      const pending = manager.pasteAtCapturedTarget("portal-caret", "Cancelled answer");
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.ok(portal, "the request is waiting on RemoteDesktop approval");
+      if (startedPosting) dispatched.push("committed input");
+      manager.cancelSelectionEdit("portal-caret");
+      if (!inputClosed && !startedPosting) dispatched.push("late approved input");
+      portal.emit("close", startedPosting ? 0 : inputClosed ? 7 : 0);
+      assert.deepEqual(
+        await pending,
+        startedPosting ? { success: true } : { success: false, code: "cancelled" }
+      );
+      assert.deepEqual(dispatched, startedPosting ? ["committed input"] : []);
+      assert.equal(clipboardManager.portalFailed, false);
+      assert.equal(fakeClipboard.text, "original");
+    });
+  });
+}
+
+test("a cancellable portal never starts an old helper without the safe EOF protocol", async () => {
+  const calls = [];
+  const Manager = loadClipboardManager({
+    spawnSync: () => ({ status: 0, stdout: Buffer.from("portal-keysym-v1") }),
+    spawn: createSuccessfulSpawn(calls),
+  });
+  const manager = new Manager();
+  const controller = new AbortController();
+  await assert.rejects(
+    manager._runPortalPaste("/mock/old-paste", { signal: controller.signal }),
+    /portal-cancellation-unavailable/
+  );
+  assert.deepEqual(calls, []);
+});
+
+for (const committed of [false, true]) {
+  test(`a caret portal deadline preserves ${committed ? "committed input" : "working paste fallbacks"}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const calls = [];
+    const successfulSpawn = createSuccessfulSpawn(calls);
+    let markPortalStarted;
+    const portalStarted = new Promise((resolve) => (markPortalStarted = resolve));
+    const Manager = loadClipboardManager({
+      spawnSync: () => ({ status: 0, stdout: Buffer.from("portal-cancel-v1 portal-approval-v1") }),
+      spawn: (command, args) => {
+        if (!args.includes("--portal")) return successfulSpawn(command, args);
+        calls.push({ command, args });
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.stdin = {
+          on() {},
+          end() {
+            process.nextTick(() => child.emit("close", committed ? 0 : 7));
+          },
+        };
+        markPortalStarted();
+        return child;
+      },
+    });
+    const manager = new Manager();
+    manager.commandExists = () => false;
+    manager.resolveLinuxFastPasteBinary = () => "/mock/linux-paste";
+    manager._readPortalToken = () => "restore-token";
+    const controller = new AbortController();
+    const options = {
+      signal: controller.signal,
+      isCancelled: () => controller.signal.aborted,
+    };
+
+    await withWaylandEnvironment("GNOME", async () => {
+      const pending = manager.pasteLinux(null, options);
+      await portalStarted;
+      t.mock.timers.tick(2500);
+      const result = await pending;
+      assert.equal(result.method, committed ? "portal" : "uinput");
+      assert.equal(controller.signal.aborted, false);
+      assert.equal(Boolean(manager.portalFailed), !committed);
+      if (!committed) {
+        await manager.pasteLinux(null, options);
+        assert.deepEqual(
+          calls.map((call) => call.args[0]),
+          ["--portal", "--uinput", "--uinput"]
+        );
+      } else assert.equal(calls.length, 1, "committed input must never be pasted twice");
+    });
+  });
+}
+
+test("Wayland test environments isolate desktop metadata and restore it after a failure", async (t) => {
+  const previous = {
+    XDG_SESSION_DESKTOP: process.env.XDG_SESSION_DESKTOP,
+    DESKTOP_SESSION: process.env.DESKTOP_SESSION,
+    SWAYSOCK: process.env.SWAYSOCK,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.XDG_SESSION_DESKTOP = "Hyprland";
+  process.env.DESKTOP_SESSION = "sway";
+  process.env.SWAYSOCK = "/tmp/stale-sway.sock";
+  const { getLinuxSessionInfo } = require("../../src/helpers/linuxSession");
+
+  await assert.rejects(
+    withWaylandEnvironment("COSMIC", async () => {
+      const session = getLinuxSessionInfo();
+      assert.equal(session.isCosmic, true);
+      assert.equal(session.isWlroots, false);
+      assert.equal(process.env.XDG_SESSION_DESKTOP, "COSMIC");
+      assert.equal(process.env.DESKTOP_SESSION, "COSMIC");
+      assert.equal(process.env.SWAYSOCK, undefined);
+      throw new Error("test callback failed");
+    }),
+    { message: "test callback failed" }
+  );
+
+  assert.equal(process.env.XDG_SESSION_DESKTOP, "Hyprland");
+  assert.equal(process.env.DESKTOP_SESSION, "sway");
+  assert.equal(process.env.SWAYSOCK, "/tmp/stale-sway.sock");
+});
 
 test("restore preserves rich clipboard formats atomically", () => {
   resetClipboard({
@@ -409,8 +781,8 @@ for (const { original, x11, when, writeAppText } of [
     resetClipboard(x11);
     let waylandText = x11.text ?? null;
     const Manager = loadClipboardManager({
-      spawnSync: (command, args) => {
-        if (command === "wl-copy" && !args.includes("--primary")) waylandText = args.at(-1);
+      spawnSync: (command, args, options = {}) => {
+        if (command === "wl-copy" && !args.includes("--primary")) waylandText = options.input;
         return waylandText === null
           ? { status: 1, stdout: Buffer.from("") }
           : { status: 0, stdout: Buffer.from(waylandText) };
@@ -698,16 +1070,19 @@ test("failed wtype continues to native Shift+Insert uinput", async () => {
   assert.deepEqual(spawnCalls[1].args, ["--uinput", "--shift-insert"]);
 });
 
-// Warp binds paste to Ctrl+Shift+V only, and COSMIC's own app ids must not read as the
-// "st" terminal ("system76").
+// cosmic-comp drops virtual-keyboard modifiers over wtype (pop-os/cosmic-comp#2945),
+// so COSMIC terminals paste via uinput instead: Shift+Insert for COSMIC Terminal / Ghostty,
+// Ctrl+Shift+V (--terminal) for Warp, and COSMIC's own app ids must not read as "st".
 for (const [appId, expected] of [
   [
-    "dev.warp.warp",
-    {
-      command: "wtype",
-      args: ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"],
-    },
+    "com.system76.CosmicTerm",
+    { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
   ],
+  [
+    "com.mitchellh.ghostty",
+    { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
+  ],
+  ["dev.warp.warp", { command: "/tmp/linux-fast-paste", args: ["--uinput", "--terminal"] }],
   [
     "com.system76.cosmicedit",
     { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
@@ -734,9 +1109,13 @@ for (const [appId, expected] of [
 // focus, and COSMIC gives no PID to spot an Electron app hosting a TUI.
 test("COSMIC ignores xdotool and keeps Shift+Insert for a window that is not a terminal", async () => {
   const spawnCalls = [];
+  const spawnSyncCalls = [];
   const TestClipboardManager = loadClipboardManager({
     spawn: createSpawn(spawnCalls, [1, 0]),
-    spawnSync: () => ({ status: 0, stdout: Buffer.from("4194322\n") }),
+    spawnSync: (command, args) => {
+      spawnSyncCalls.push({ command, args });
+      return { status: 0, stdout: Buffer.from("4194322\n") };
+    },
     cosmicAppId: "code",
   });
   const manager = new TestClipboardManager();
@@ -752,11 +1131,11 @@ test("COSMIC ignores xdotool and keeps Shift+Insert for a window that is not a t
     spawnCalls.map((call) => call.args),
     [["--uinput", "--shift-insert"], ["--shift-insert"]]
   );
+  assert.deepEqual(spawnSyncCalls, []);
 });
 
-// On COSMIC wtype only pastes into terminals, so it is reported for the guidance
-// without becoming the paste method.
-test("COSMIC reports wtype without making it the paste method", async (t) => {
+// COSMIC never uses or recommends wtype because cosmic-comp ignores virtual-keyboard modifiers.
+test("COSMIC ignores wtype and reports uinput as the paste method", async (t) => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   Object.defineProperty(process, "platform", { value: "linux" });
   t.after(() => Object.defineProperty(process, "platform", platform));
@@ -765,11 +1144,11 @@ test("COSMIC reports wtype without making it the paste method", async (t) => {
   manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
   manager._canAccessUinput = () => true;
 
-  for (const hasWtype of [true, false]) {
-    manager.commandExists = (command) => hasWtype && command === "wtype";
+  for (const wtypeInstalled of [true, false]) {
+    manager.commandExists = (command) => wtypeInstalled && command === "wtype";
     const status = await withWaylandEnvironment("COSMIC", () => manager.checkPasteTools());
     assert.equal(status.isCosmic, true);
-    assert.equal(status.hasWtype, hasWtype);
+    assert.equal(status.hasWtype, false);
     assert.equal(status.method, "uinput");
     assert.deepEqual(status.tools, []);
   }
@@ -790,6 +1169,88 @@ test("GNOME tries uinput before a tokenless portal", async () => {
   assert.deepEqual(spawnCalls, [
     { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
   ]);
+});
+
+test("GNOME skips inaccessible uinput and falls back to the portal", async () => {
+  const spawnCalls = [];
+  const TestClipboardManager = loadClipboardManager({
+    spawn: createSuccessfulSpawn(spawnCalls),
+  });
+  const manager = new TestClipboardManager();
+  manager.commandExists = () => false;
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+  manager._canAccessUinput = () => false;
+
+  const result = await withWaylandEnvironment("GNOME", () => manager.pasteLinux(null));
+
+  assert.equal(result.method, "portal");
+  assert.deepEqual(spawnCalls, [
+    { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+  ]);
+});
+
+test("uinput dispatch rechecks permissions instead of trusting cached access", async (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux" });
+  t.after(() => Object.defineProperty(process, "platform", platform));
+  let writable = false;
+  const access = t.mock.method(fs, "accessSync", (file, mode) => {
+    assert.equal(file, "/dev/uinput");
+    assert.equal(mode, fs.constants.W_OK);
+    if (!writable) throw new Error("EACCES");
+  });
+  const spawnCalls = [];
+  const TestClipboardManager = loadClipboardManager({
+    spawn: createSuccessfulSpawn(spawnCalls),
+    realUinputAccess: true,
+  });
+  const manager = new TestClipboardManager();
+  manager.commandExists = () => false;
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+
+  assert.equal(manager._canAccessUinput(), false);
+  writable = true;
+  const granted = await withWaylandEnvironment("GNOME", () => manager.pasteLinux(null));
+  assert.equal(granted.method, "uinput");
+  assert.equal(manager._canAccessUinput(), true);
+
+  writable = false;
+  const revoked = await withWaylandEnvironment("GNOME", () => manager.pasteLinux(null));
+  assert.equal(revoked.method, "portal");
+  assert.equal(manager._canAccessUinput(), false);
+  assert.equal(access.mock.callCount(), 3);
+  assert.deepEqual(spawnCalls, [
+    { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
+    { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+  ]);
+});
+
+test("uinput logs dispatch without claiming the target received the paste", async (t) => {
+  const debugLogger = require("../../src/helpers/debugLogger");
+  const info = t.mock.method(debugLogger, "info", () => {});
+  const TestClipboardManager = loadClipboardManager({ spawn: createSuccessfulSpawn([]) });
+  const manager = new TestClipboardManager();
+  const log = t.mock.method(manager, "safeLog", () => {});
+  // Unrelated diagnostics must not make this wording check fail.
+  debugLogger.info("Unrelated diagnostic", { method: "other" }, "clipboard");
+  manager.safeLog("✅ Paste successful using another tool");
+  manager.commandExists = () => false;
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+
+  const result = await withWaylandEnvironment("GNOME", () => manager.pasteLinux(null));
+
+  assert.equal(result.method, "uinput");
+  const uinputEvents = info.mock.calls.filter((call) => call.arguments[1]?.method === "uinput");
+  assert.ok(uinputEvents.some((call) => call.arguments[0] === "Paste injection dispatched"));
+  assert.ok(uinputEvents.every((call) => !call.arguments[0].includes("Paste successful")));
+  const uinputMessages = log.mock.calls
+    .map((call) => call.arguments[0])
+    .filter((message) => message.includes("linux-fast-paste (uinput)"));
+  assert.ok(uinputMessages.some((message) => message.includes("injection dispatched")));
+  assert.ok(uinputMessages.every((message) => !message.includes("Paste successful")));
 });
 
 test("GNOME falls back to a tokenless portal after uinput fails", async () => {
@@ -869,6 +1330,7 @@ test("GNOME pastes through a running ydotoold before the ephemeral uinput device
   manager._readPortalToken = () => null;
   manager._isYdotoolDaemonRunning = () => true;
   manager._isYdotoolLegacy = () => false;
+  manager._canAccessUinput = () => false;
 
   const result = await withWaylandEnvironment("GNOME", () => manager.pasteLinux(null));
 
@@ -969,6 +1431,443 @@ test("KDE tries portal before uinput", async () => {
   );
 });
 
+test("KDE portal paste does not probe xdotool on XWayland", async () => {
+  const spawnCalls = [];
+  const spawnSyncCalls = [];
+  const TestClipboardManager = loadClipboardManager({
+    spawn: createSuccessfulSpawn(spawnCalls),
+    spawnSync(command, args) {
+      spawnSyncCalls.push({ command, args });
+      return { status: 1, stdout: Buffer.from("") };
+    },
+  });
+  const manager = new TestClipboardManager();
+  manager.commandExists = (command) => command === "xdotool";
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+
+  await withWaylandEnvironment("KDE", async () => {
+    process.env.DISPLAY = ":0";
+    await manager.pasteLinux(null);
+  });
+
+  assert.deepEqual(spawnCalls, [
+    { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+  ]);
+  assert.deepEqual(spawnSyncCalls, []);
+});
+
+test("KDE detects Cursor through kdotool and uses Shift+Insert even at the XTest fallback", async () => {
+  const spawnCalls = [];
+  const spawnSyncCalls = [];
+  const TestClipboardManager = loadClipboardManager({
+    spawn: createSpawn(spawnCalls, [1, 1, 0]),
+    spawnSync(command, args) {
+      spawnSyncCalls.push({ command, args });
+      if (args[0] === "getactivewindow") return { status: 0, stdout: Buffer.from("cursor-id\n") };
+      if (args[0] === "getwindowclassname") return { status: 0, stdout: Buffer.from("cursor\n") };
+      if (args[0] === "getwindowpid") return { status: 0, stdout: Buffer.from("4242\n") };
+      return { status: 1, stdout: Buffer.from("") };
+    },
+    fsOverrides: {
+      readlinkSync: () => "/opt/Cursor/cursor",
+      existsSync: (filePath) => filePath === path.normalize("/opt/Cursor/resources/app"),
+    },
+  });
+  const manager = new TestClipboardManager();
+  manager.commandExists = (command) => command === "kdotool";
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+
+  const result = await withWaylandEnvironment("KDE", () => {
+    process.env.DISPLAY = ":0";
+    return manager.pasteLinux(null);
+  });
+
+  assert.equal(result.method, "xtest-xwayland");
+  assert.deepEqual(spawnCalls, [
+    { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+    { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
+    { command: "/tmp/linux-fast-paste", args: ["--shift-insert"] },
+  ]);
+  assert.deepEqual(spawnSyncCalls, [
+    { command: "kdotool", args: ["getactivewindow"] },
+    { command: "kdotool", args: ["getwindowclassname", "cursor-id"] },
+    { command: "kdotool", args: ["getwindowpid", "cursor-id"] },
+  ]);
+});
+
+for (const qdbus of ["qdbus6", "qdbus"]) {
+  test(`KDE detects Cursor through ${qdbus} when kdotool is unavailable and uses Shift+Insert`, async () => {
+    const spawnCalls = [];
+    const spawnSyncCalls = [];
+    const executableReads = [];
+    let kwinScript;
+    const TestClipboardManager = loadClipboardManager({
+      spawn: createSuccessfulSpawn(spawnCalls),
+      spawnSync(command, args) {
+        spawnSyncCalls.push({ command, args });
+        if (command === qdbus && args[2] === "loadScript") {
+          return { status: 0, stdout: Buffer.from("7\n") };
+        }
+        if (command === "journalctl") {
+          const info = JSON.stringify({ windowClass: "Cursor", pid: 4242 });
+          const marker = `OW_CLASS_${process.pid}:`;
+          return { status: 0, stdout: Buffer.from(`${marker}${info}\n${marker}invalid\n`) };
+        }
+        return { status: 0, stdout: Buffer.from("") };
+      },
+      fsOverrides: {
+        writeFileSync: (_filePath, script) => {
+          kwinScript = script;
+        },
+        readlinkSync: (filePath) => {
+          executableReads.push(filePath);
+          return "/opt/Cursor/cursor";
+        },
+        existsSync: (filePath) => filePath === path.normalize("/opt/Cursor/resources/app.asar"),
+      },
+    });
+    const manager = new TestClipboardManager();
+    manager.commandExists = (command) => command === qdbus || command === "xdotool";
+    manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+    manager._readPortalToken = () => null;
+
+    await withWaylandEnvironment("KDE", async () => {
+      process.env.DISPLAY = ":0";
+      await manager.pasteLinux(null);
+    });
+
+    assert.deepEqual(spawnCalls, [
+      { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+    ]);
+    assert.deepEqual(executableReads, ["/proc/4242/exe"]);
+    assert.match(kwinScript, /windowClass: w \? w\.resourceClass/);
+    assert.match(kwinScript, /pid: w \? w\.pid/);
+    assert.deepEqual(
+      spawnSyncCalls.map((call) => call.command),
+      [qdbus, qdbus, "sleep", "journalctl", qdbus]
+    );
+    assert.deepEqual(spawnSyncCalls.at(-1).args, ["org.kde.KWin", "/Scripting/Script7", "stop"]);
+  });
+}
+
+for (const legacy of [false, true]) {
+  test(`KDE uses a running ydotoold before ephemeral uinput (${legacy ? "legacy" : "current"})`, async () => {
+    const calls = [];
+    const Manager = loadClipboardManager({ spawn: createSpawn(calls, [1, 0]) });
+    const manager = new Manager();
+    manager.commandExists = (command) => command === "ydotool";
+    manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+    manager._readPortalToken = () => null;
+    manager._isYdotoolDaemonRunning = () => true;
+    manager._isYdotoolLegacy = () => legacy;
+
+    const result = await withWaylandEnvironment("KDE", () => manager.pasteLinux(null));
+
+    assert.equal(result.method, "ydotool");
+    assert.deepEqual(calls, [
+      { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+      {
+        command: "ydotool",
+        args: legacy ? ["key", "shift+Insert"] : ["key", "42:1", "110:1", "110:0", "42:0"],
+      },
+    ]);
+  });
+}
+
+test("KDE keeps a successful portal ahead of a running ydotoold", async () => {
+  const calls = [];
+  const Manager = loadClipboardManager({ spawn: createSuccessfulSpawn(calls) });
+  const manager = new Manager();
+  manager.commandExists = (command) => command === "ydotool";
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+  manager._isYdotoolDaemonRunning = () => true;
+
+  const result = await withWaylandEnvironment("KDE", () => manager.pasteLinux(null));
+
+  assert.equal(result.method, "portal");
+  assert.deepEqual(calls, [
+    { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+  ]);
+});
+
+test("KDE falls back to ephemeral uinput when ydotool fails", async () => {
+  const calls = [];
+  const Manager = loadClipboardManager({ spawn: createSpawn(calls, [1, 1, 0]) });
+  const manager = new Manager();
+  manager.commandExists = (command) => command === "ydotool";
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+  manager._isYdotoolDaemonRunning = () => true;
+  manager._isYdotoolLegacy = () => false;
+
+  const result = await withWaylandEnvironment("KDE", () => manager.pasteLinux(null));
+
+  assert.equal(result.method, "uinput");
+  assert.deepEqual(
+    calls.map(({ command }) => command),
+    ["/tmp/linux-fast-paste", "ydotool", "/tmp/linux-fast-paste"]
+  );
+  assert.deepEqual(calls[2].args, ["--uinput", "--shift-insert"]);
+});
+
+test("KDE does not retry a failed ydotool after the native paths fail", async () => {
+  const calls = [];
+  const Manager = loadClipboardManager({ spawn: createSpawn(calls, [1, 1, 1]) });
+  const manager = new Manager();
+  manager.commandExists = (command) => command === "ydotool";
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager._readPortalToken = () => null;
+  manager._isYdotoolDaemonRunning = () => true;
+  manager._isYdotoolLegacy = () => false;
+
+  await assert.rejects(
+    withWaylandEnvironment("KDE", () => manager.pasteLinux(null)),
+    {
+      code: "PASTE_SIMULATION_FAILED",
+    }
+  );
+
+  assert.deepEqual(
+    calls.map(({ command }) => command),
+    ["/tmp/linux-fast-paste", "ydotool", "/tmp/linux-fast-paste"]
+  );
+});
+
+for (const [windowClass, expectedFlag] of [
+  ["code", "--shift-insert"],
+  [" Code ", "--shift-insert"],
+  ["code-insiders", "--shift-insert"],
+  [" Code - Insiders ", "--shift-insert"],
+  ["code-oss", "--shift-insert"],
+  ["Code - OSS", "--shift-insert"],
+  ["com.microsoft.vscode", "--shift-insert"],
+  [" Com.Microsoft.VSCode ", "--shift-insert"],
+  ["konsole", "--shift-insert"],
+  [null, "--shift-insert"],
+  ["kitty", "--terminal"],
+  ["firefox", null],
+  ["my-code-editor", null],
+  ["com.microsoft.vscode-other", null],
+  ["code - oss-other", null],
+  ["decode", null],
+]) {
+  for (const desktop of ["KDE", "Hyprland"]) {
+    test(`${desktop} chooses the paste shortcut for ${JSON.stringify(windowClass)} without an X11 PID`, async () => {
+      const calls = [];
+      const TestClipboardManager = loadClipboardManager({ spawn: createSuccessfulSpawn(calls) });
+      const manager = new TestClipboardManager();
+      manager.commandExists = (command) => desktop === "Hyprland" && command === "wtype";
+      manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+      manager._readPortalToken = () => null;
+      manager._detectKdeWindowInfo = () => (windowClass ? { windowClass, pid: null } : null);
+      manager._detectHyprlandWindowClass = () => windowClass;
+
+      await withWaylandEnvironment(desktop, () => manager.pasteLinux(null));
+
+      // KDE's portal uses Shift+Insert for every non-Warp window (#2055).
+      // Hyprland still distinguishes VS Code from unrelated window identities.
+      const wtypeArgs =
+        expectedFlag === "--shift-insert"
+          ? ["-M", "shift", "-k", "Insert", "-m", "shift"]
+          : expectedFlag === "--terminal"
+            ? ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+            : ["-M", "ctrl", "-k", "v", "-m", "ctrl"];
+      assert.deepEqual(calls, [
+        desktop === "KDE"
+          ? { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] }
+          : { command: "wtype", args: wtypeArgs },
+      ]);
+      // VS Code's editor is not a terminal; do not change copy classification.
+      if (
+        windowClass?.trim().toLowerCase().startsWith("code") ||
+        windowClass?.trim().toLowerCase() === "com.microsoft.vscode"
+      ) {
+        assert.equal(manager.isLinuxTerminalWindowClass(windowClass), false);
+      }
+    });
+  }
+}
+
+test("Hyprland keeps VS Code's text paste shortcut when wtype fails", async () => {
+  const calls = [];
+  const TestClipboardManager = loadClipboardManager({
+    spawn: createSpawn(calls, [1, 0], { stdout: ["", "ok\n"] }),
+    spawnSync: (command, args) => {
+      assert.equal(command, "hyprctl");
+      assert.deepEqual(args, ["activewindow", "-j"]);
+      return { status: 0, stdout: Buffer.from(JSON.stringify({ class: "com.microsoft.vscode" })) };
+    },
+  });
+  const manager = new TestClipboardManager();
+  manager.commandExists = (command) => command === "wtype" || command === "hyprctl";
+  manager.resolveLinuxFastPasteBinary = () => null;
+
+  const result = await withWaylandEnvironment("Hyprland", () => {
+    assert.equal(manager._detectHyprlandWindowClass(), "com.microsoft.vscode");
+    return manager.pasteLinux(null);
+  });
+
+  assert.equal(result.method, "hyprland-sendshortcut");
+  assert.deepEqual(calls, [
+    {
+      command: "wtype",
+      args: ["-M", "shift", "-k", "Insert", "-m", "shift"],
+    },
+    {
+      command: "hyprctl",
+      args: [
+        "dispatch",
+        'hl.dsp.send_shortcut({ mods = "SHIFT", key = "Insert", window = "activewindow" })',
+      ],
+    },
+  ]);
+});
+
+for (const [windowClass, modeFlags] of [
+  ["com.microsoft.vscode", ["--shift-insert"]],
+  ["firefox", []],
+]) {
+  test(`KDE preserves the target and paste shortcut for ${windowClass} when portal and uinput fail`, async () => {
+    const calls = [];
+    const TestClipboardManager = loadClipboardManager({
+      spawn: createSpawn(calls, [1, 1, 0]),
+      spawnSync: (command, args) => {
+        assert.equal(command, "xdotool");
+        calls.push({ command, args });
+        const values = {
+          getactivewindow: "123",
+          getwindowclassname: windowClass,
+          getwindowpid: "",
+        };
+        assert.ok(Object.hasOwn(values, args[0]));
+        return { status: 0, stdout: Buffer.from(values[args[0]]) };
+      },
+    });
+    const manager = new TestClipboardManager();
+    manager.commandExists = (command) => command === "xdotool";
+    manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+    manager._readPortalToken = () => null;
+
+    const result = await withWaylandEnvironment("KDE", () => {
+      process.env.DISPLAY = ":99";
+      return manager.pasteLinux(null);
+    });
+
+    assert.equal(result.method, "xtest-xwayland");
+    assert.deepEqual(calls, [
+      { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] },
+      { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
+      { command: "xdotool", args: ["getactivewindow"] },
+      { command: "xdotool", args: ["getwindowclassname", "123"] },
+      { command: "xdotool", args: ["getwindowpid", "123"] },
+      { command: "/tmp/linux-fast-paste", args: ["--window", "123", ...modeFlags] },
+    ]);
+  });
+}
+
+for (const usePortal of [true, false]) {
+  test(`VS Code uses Shift+Insert via ${usePortal ? "portal" : "xdotool"} when /proc metadata is unreadable`, async (t) => {
+    const readFileSync = fs.readFileSync;
+    const readlinkSync = fs.readlinkSync;
+    t.mock.method(fs, "readFileSync", function (file, ...args) {
+      if (file === "/proc/424242/comm") throw new Error("permission denied");
+      return readFileSync.call(this, file, ...args);
+    });
+    t.mock.method(fs, "readlinkSync", function (file, ...args) {
+      if (file === "/proc/424242/exe") throw new Error("permission denied");
+      return readlinkSync.call(this, file, ...args);
+    });
+    const calls = [];
+    const TestClipboardManager = loadClipboardManager({
+      spawn: createSuccessfulSpawn(calls),
+      spawnSync: (command, args) => {
+        assert.equal(command, "xdotool");
+        const values = {
+          getactivewindow: "123",
+          getwindowclassname: "Code",
+          getwindowpid: "424242",
+        };
+        assert.ok(Object.hasOwn(values, args[0]));
+        return { status: 0, stdout: Buffer.from(values[args[0]]) };
+      },
+    });
+    const manager = new TestClipboardManager();
+    manager.commandExists = (command) => command === "xdotool";
+    manager.resolveLinuxFastPasteBinary = () => (usePortal ? "/tmp/linux-fast-paste" : null);
+    manager._readPortalToken = () => null;
+    if (usePortal) manager._detectKdeWindowInfo = () => ({ windowClass: "code", pid: 424242 });
+
+    await withWaylandEnvironment("KDE", () => {
+      process.env.DISPLAY = ":99";
+      return manager.pasteLinux(null);
+    });
+
+    assert.deepEqual(calls, [
+      usePortal
+        ? { command: "/tmp/linux-fast-paste", args: ["--portal", "--shift-insert"] }
+        : { command: "xdotool", args: ["windowactivate", "--sync", "123", "key", "shift+Insert"] },
+    ]);
+  });
+}
+
+test(
+  "KWin class detection recovers after temp cleanup or a failed script write",
+  { skip: process.platform === "win32" && "Windows has no POSIX file modes" },
+  (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ow-kwin-"));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    fs.chmodSync(tmp, 0o755);
+    t.mock.method(os, "tmpdir", () => tmp);
+
+    let script;
+    const marker = `OW_CLASS_${process.pid}:`;
+    const Manager = loadClipboardManager({
+      spawnSync(command, args) {
+        if (args.includes("loadScript")) {
+          script = args.at(-1);
+          if (!fs.existsSync(script) || !fs.readFileSync(script, "utf8").includes(marker)) {
+            return { status: 1 };
+          }
+        }
+        return {
+          status: 0,
+          stdout: Buffer.from(
+            command === "journalctl"
+              ? marker + JSON.stringify({ windowClass: "kate", pid: 1 })
+              : "1"
+          ),
+        };
+      },
+    });
+    const manager = new Manager();
+    manager.commandExists = (command) => command === "qdbus6";
+    assert.equal(manager._detectKdeWindowClass(), "kate");
+    const dir = path.dirname(script);
+    assert.equal(path.dirname(dir), tmp);
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(script).mode & 0o777, 0o600);
+
+    fs.unlinkSync(script);
+    assert.equal(manager._detectKdeWindowClass(), "kate");
+    fs.rmSync(dir, { recursive: true });
+    const write = fs.writeFileSync;
+    t.mock.method(
+      fs,
+      "writeFileSync",
+      (file, data, options) => {
+        write(file, "", options);
+        throw new Error("interrupted write");
+      },
+      { times: 1 }
+    );
+    assert.equal(manager._detectKdeWindowClass(), null);
+    assert.equal(manager._detectKdeWindowClass(), "kate");
+  }
+);
+
 // On a non-Latin layout KWin can't map XK_v, so the Ctrl+V (or Ctrl+Shift+V) a
 // detected window would get reaches it as Ctrl alone (#2055).
 for (const windowClass of ["chromium", "kitty"]) {
@@ -981,7 +1880,7 @@ for (const windowClass of ["chromium", "kitty"]) {
     manager.commandExists = () => false;
     manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
     manager._readPortalToken = () => null;
-    manager._detectKdeWindowClass = () => windowClass;
+    manager._detectKdeWindowInfo = () => ({ windowClass, pid: null });
 
     await withWaylandEnvironment("KDE", () => manager.pasteLinux(null));
 
@@ -1002,7 +1901,7 @@ test("KDE portal sends Ctrl+Shift+V to a detected Warp window", async () => {
   manager.commandExists = () => false;
   manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
   manager._readPortalToken = () => null;
-  manager._detectKdeWindowClass = () => "dev.warp.warp";
+  manager._detectKdeWindowInfo = () => ({ windowClass: "dev.warp.warp", pid: null });
 
   await withWaylandEnvironment("KDE", () => manager.pasteLinux(null));
 
@@ -1012,13 +1911,15 @@ test("KDE portal sends Ctrl+Shift+V to a detected Warp window", async () => {
   );
 });
 
-// The Shift+Insert switch for #2055 is KWin-specific: a detected GNOME window
-// keeps Ctrl+V through the portal.
-test("GNOME portal sends Ctrl+V to a detected window", async () => {
+// GNOME has no compositor-native target detection here. Even a successful XWayland
+// probe can name a different window, so the portal keeps the unknown-target chord.
+test("GNOME portal uses Shift+Insert without probing an XWayland window", async () => {
   const spawnCalls = [];
+  const spawnSyncCalls = [];
   const TestClipboardManager = loadClipboardManager({
     spawn: createSpawn(spawnCalls, [0]),
     spawnSync: (command, args) => {
+      spawnSyncCalls.push({ command, args });
       if (command === "xdotool" && args.includes("getwindowclassname")) {
         return { status: 0, stdout: Buffer.from("firefox\n") };
       }
@@ -1041,9 +1942,50 @@ test("GNOME portal sends Ctrl+V to a detected window", async () => {
 
   assert.deepEqual(
     spawnCalls.map((call) => call.args),
-    [["--portal", "--restore-token", "restore-token"]]
+    [["--portal", "--shift-insert", "--restore-token", "restore-token"]]
   );
+  assert.deepEqual(spawnSyncCalls, []);
 });
+
+for (const [desktop, tool, expected] of [
+  ["Sway", "wtype", { command: "wtype", args: ["-M", "shift", "-k", "Insert", "-m", "shift"] }],
+  [
+    "Hyprland",
+    "hyprctl",
+    {
+      command: "hyprctl",
+      args: [
+        "dispatch",
+        'hl.dsp.send_shortcut({ mods = "CTRL SHIFT", key = "V", window = "activewindow" })',
+      ],
+    },
+  ],
+  ["Unknown", null, { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] }],
+]) {
+  test(`${desktop} native paste does not probe xdotool on XWayland`, async () => {
+    const spawnCalls = [];
+    const spawnSyncCalls = [];
+    const TestClipboardManager = loadClipboardManager({
+      spawn: createSpawn(spawnCalls, [0], { stdout: ["ok\n"] }),
+      spawnSync(command, args) {
+        spawnSyncCalls.push({ command, args });
+        return { status: 0, stdout: Buffer.from("42\n") };
+      },
+    });
+    const manager = new TestClipboardManager();
+    manager.commandExists = (command) => command === "xdotool" || command === tool;
+    manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+    manager._detectHyprlandWindowClass = () => "kitty";
+
+    await withWaylandEnvironment(desktop, () => {
+      process.env.DISPLAY = ":0";
+      return manager.pasteLinux(null);
+    });
+
+    assert.deepEqual(spawnCalls, [expected]);
+    assert.deepEqual(spawnSyncCalls, []);
+  });
+}
 
 test("portal exit zero succeeds with or without a restore token", async () => {
   const calls = [];
@@ -1117,22 +2059,28 @@ test("portal exit six reports unavailable symbolic input", async () => {
   );
 });
 
-test("Wayland ydotool uses raw Shift+Insert keycodes", async () => {
+test("Wayland ydotool uses raw Shift+Insert keycodes without probing xdotool", async () => {
   const spawnCalls = [];
+  const spawnSyncCalls = [];
   const TestClipboardManager = loadClipboardManager({
     spawn: createSuccessfulSpawn(spawnCalls),
+    spawnSync: createSpawnSync(spawnSyncCalls),
   });
   const manager = new TestClipboardManager();
-  manager.commandExists = (command) => command === "ydotool";
+  manager.commandExists = (command) => command === "ydotool" || command === "xdotool";
   manager._isYdotoolDaemonRunning = () => true;
   manager._isYdotoolLegacy = () => false;
   manager.resolveLinuxFastPasteBinary = () => null;
 
-  await withWaylandEnvironment("Unknown", () => manager.pasteLinux(null));
+  await withWaylandEnvironment("Unknown", () => {
+    process.env.DISPLAY = ":0";
+    return manager.pasteLinux(null);
+  });
 
   assert.deepEqual(spawnCalls, [
     { command: "ydotool", args: ["key", "42:1", "110:1", "110:0", "42:0"] },
   ]);
+  assert.deepEqual(spawnSyncCalls, []);
 });
 
 test("successful Wayland dispatch starts clipboard restoration", async () => {
@@ -1155,25 +2103,139 @@ test("successful Wayland dispatch starts clipboard restoration", async () => {
   assert.equal(restoreCalled, true);
 });
 
-test("XWayland fallback remains reachable after native Wayland failure", async () => {
-  const spawnCalls = [];
+for (const hasXdotool of [false, true]) {
+  test(`XWayland fallback remains reachable after native Wayland failure with xdotool=${hasXdotool}`, async () => {
+    const calls = [];
+    const TestClipboardManager = loadClipboardManager({
+      spawn: createSpawn(calls, [1, 0]),
+      spawnSync(command, args) {
+        calls.push({ command, args });
+        return { status: 0, stdout: Buffer.from(args[0] === "getactivewindow" ? "42\n" : "") };
+      },
+    });
+    const manager = new TestClipboardManager();
+    manager.commandExists = (command) => hasXdotool && command === "xdotool";
+    manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+
+    const result = await withWaylandEnvironment("Unknown", () => {
+      process.env.DISPLAY = ":0";
+      return manager.pasteLinux(null);
+    });
+
+    assert.equal(result.method, "xtest-xwayland");
+    assert.deepEqual(calls, [
+      { command: "/tmp/linux-fast-paste", args: ["--uinput", "--shift-insert"] },
+      ...(hasXdotool
+        ? [
+            { command: "xdotool", args: ["getactivewindow"] },
+            { command: "xdotool", args: ["getwindowclassname", "42"] },
+            { command: "xdotool", args: ["getwindowpid", "42"] },
+          ]
+        : []),
+      {
+        command: "/tmp/linux-fast-paste",
+        args: hasXdotool ? ["--window", "42", "--shift-insert"] : ["--shift-insert"],
+      },
+    ]);
+  });
+}
+
+test("Wayland probes xdotool only after ydotool fails without the native binary", async () => {
+  const calls = [];
   const TestClipboardManager = loadClipboardManager({
-    spawn: createSpawn(spawnCalls, [1, 0]),
+    spawn: createSpawn(calls, [1, 0]),
+    spawnSync(command, args) {
+      calls.push({ command, args });
+      const output = { getactivewindow: "42", getwindowclassname: "kitty" };
+      return { status: 0, stdout: Buffer.from(output[args[0]] ?? "") };
+    },
   });
   const manager = new TestClipboardManager();
-  manager.commandExists = () => false;
-  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  manager.commandExists = (command) => command === "ydotool" || command === "xdotool";
+  manager._isYdotoolDaemonRunning = () => true;
+  manager._isYdotoolLegacy = () => false;
+  manager.resolveLinuxFastPasteBinary = () => null;
 
-  await withWaylandEnvironment("Unknown", async () => {
+  const result = await withWaylandEnvironment("Unknown", () => {
     process.env.DISPLAY = ":0";
-    await manager.pasteLinux(null);
+    return manager.pasteLinux(null);
   });
 
-  assert.deepEqual(
-    spawnCalls.map((call) => call.args),
-    [["--uinput", "--shift-insert"], ["--shift-insert"]]
-  );
+  assert.equal(result.method, "xdotool");
+  assert.deepEqual(calls, [
+    { command: "ydotool", args: ["key", "42:1", "110:1", "110:0", "42:0"] },
+    { command: "xdotool", args: ["getactivewindow"] },
+    { command: "xdotool", args: ["getwindowclassname", "42"] },
+    { command: "xdotool", args: ["getwindowpid", "42"] },
+    { command: "xdotool", args: ["windowactivate", "--sync", "42", "key", "ctrl+shift+v"] },
+  ]);
 });
+
+for (const [app, windowClass, comm, electron, expected] of [
+  [
+    "Firefox",
+    "firefox",
+    "firefox",
+    false,
+    { command: "/tmp/linux-fast-paste", args: ["--window", "42"] },
+  ],
+  [
+    "kitty",
+    "kitty",
+    "kitty",
+    false,
+    { command: "/tmp/linux-fast-paste", args: ["--window", "42", "--terminal"] },
+  ],
+  [
+    "Cursor",
+    "cursor",
+    "cursor",
+    true,
+    { command: "/tmp/linux-fast-paste", args: ["--window", "42", "--shift-insert"] },
+  ],
+  [
+    "Konsole without WM_CLASS",
+    "",
+    "konsole",
+    false,
+    { command: "xdotool", args: ["windowactivate", "--sync", "42", "key", "shift+Insert"] },
+  ],
+]) {
+  test(`X11 still probes the target and chooses the paste chord for ${app}`, async () => {
+    const calls = [];
+    const TestClipboardManager = loadClipboardManager({
+      spawn: createSuccessfulSpawn(calls),
+      spawnSync(command, args) {
+        calls.push({ command, args });
+        const output = {
+          getactivewindow: "42",
+          getwindowclassname: windowClass,
+          getwindowpid: "4242",
+        };
+        return { status: 0, stdout: Buffer.from(output[args[0]] ?? "") };
+      },
+      fsOverrides: {
+        readFileSync: (filePath, ...args) =>
+          filePath === "/proc/4242/comm" ? comm : fs.readFileSync(filePath, ...args),
+        readlinkSync: () => "/opt/Cursor/cursor",
+        existsSync: (filePath) =>
+          electron && filePath === path.normalize("/opt/Cursor/resources/app.asar"),
+      },
+    });
+    const manager = new TestClipboardManager();
+    manager.commandExists = (command) => command === "xdotool";
+    manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+
+    await withX11Environment(() => manager.pasteLinux(null));
+
+    assert.deepEqual(calls, [
+      { command: "xdotool", args: ["getactivewindow"] },
+      { command: "xdotool", args: ["getwindowclassname", "42"] },
+      { command: "xdotool", args: ["getwindowpid", "42"] },
+      expected,
+    ]);
+  });
+}
 
 const MODIFIER_WAIT_CALL = {
   command: "/tmp/linux-fast-paste",
@@ -1230,6 +2292,129 @@ test("modifiers still held leave the text on the clipboard without injecting", a
   assert.equal(result.pasted, false);
   assert.equal(result.reason, "modifiers-held");
   assert.equal(restoreScheduled, false, "the transcript stays on the clipboard");
+});
+
+// The helper reports before it closes its X display or input devices, which can take
+// hundreds of milliseconds, so the wait settles on the line rather than on exit.
+function loadWithModifierHelper() {
+  const helper = new EventEmitter();
+  helper.stdout = new EventEmitter();
+  helper.stderr = new EventEmitter();
+  helper.exitCode = null;
+  helper.kills = [];
+  helper.kill = (signal) => helper.kills.push(signal);
+  const TestClipboardManager = loadClipboardManager({
+    spawn: () => helper,
+    realModifierWait: true,
+  });
+  const manager = new TestClipboardManager();
+  manager.resolveLinuxFastPasteBinary = () => "/tmp/linux-fast-paste";
+  let result = null;
+  const awaitRelease = () => manager._awaitModifierRelease().then((value) => (result = value));
+  // A setImmediate turn, which the mocked setTimeout doesn't hold back.
+  const settledResult = () => new Promise((resolve) => setImmediate(() => resolve(result)));
+  return { awaitRelease, settledResult, helper };
+}
+
+test("the modifier wait resolves on the helper's line, and still kills a helper that never exits", async (t) => {
+  // killProcess sends no signal on Windows, where this Linux helper never runs.
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+  t.after(() => Object.defineProperty(process, "platform", platform));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { awaitRelease, settledResult, helper } = loadWithModifierHelper();
+
+  awaitRelease();
+  helper.stdout.emit("data", "MODIFIERS released 0\n");
+  assert.deepEqual(await settledResult(), { state: "released", waitedMs: 0 });
+
+  t.mock.timers.tick(2499);
+  assert.deepEqual(helper.kills, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(helper.kills, ["SIGKILL"]);
+});
+
+test("the modifier wait reads a line split across chunks only once it is whole", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { awaitRelease, settledResult, helper } = loadWithModifierHelper();
+
+  awaitRelease();
+  helper.stdout.emit("data", "MODIFIERS released 4");
+  assert.equal(await settledResult(), null, "a partial line could still grow digits");
+
+  helper.stdout.emit("data", "0\n");
+  assert.deepEqual(await settledResult(), { state: "released", waitedMs: 40 });
+});
+
+test("a helper that exits after its line is logged once and never killed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const debugLogger = require("../../src/helpers/debugLogger");
+  const info = t.mock.method(debugLogger, "info", () => {});
+  const { awaitRelease, settledResult, helper } = loadWithModifierHelper();
+
+  awaitRelease();
+  helper.stdout.emit("data", "MODIFIERS held 1500\n");
+  // exitCode stays null, so only clearing the watchdog on close keeps it from killing.
+  helper.emit("close", 0);
+  assert.deepEqual(await settledResult(), { state: "held", waitedMs: 1500 });
+
+  t.mock.timers.tick(2500);
+  assert.deepEqual(helper.kills, []);
+  assert.equal(
+    info.mock.calls.filter((call) => call.arguments[0] === "Waited for held modifier keys").length,
+    1
+  );
+});
+
+// wl-copy and xclip exit once a forked child owns the selection, and that child keeps
+// every descriptor it inherited. The stand-in does the same, and its child outlives
+// the timeout given here, so a write that waited on an inherited pipe would take
+// seconds, not milliseconds.
+function loadWithForkingClipboardTool(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-`));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, name), "#!/bin/sh\n( sleep 5 ) &\nexit 0\n", {
+    mode: 0o755,
+  });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${previousPath}`;
+  t.after(() => (process.env.PATH = previousPath));
+
+  const TestClipboardManager = loadClipboardManager({
+    spawnSync: (command, args, options) =>
+      childProcess.spawnSync(command, args, { ...options, timeout: 10000 }),
+  });
+  const manager = new TestClipboardManager();
+  manager.commandExists = (command) => command === name;
+  return manager;
+}
+
+function timed(write) {
+  const startedAt = Date.now();
+  const result = write();
+  return { result, elapsedMs: Date.now() - startedAt };
+}
+
+test("a wl-copy write returns once wl-copy exits, not when its forked child does", (t) => {
+  if (process.platform === "win32") return t.skip("needs a POSIX shell");
+  resetClipboard({ text: "" });
+  const manager = loadWithForkingClipboardTool(t, "wl-copy");
+
+  const { result, elapsedMs } = timed(() => manager._writeClipboardWayland("dictated text"));
+
+  assert.equal(result, true);
+  assert.ok(elapsedMs < 2500, `wl-copy took ${elapsedMs} ms, waiting on its child`);
+});
+
+test("an xclip write returns once xclip exits, not when its forked child does", (t) => {
+  if (process.platform !== "linux") return t.skip("the X11 selection writes run on Linux only");
+  const manager = loadWithForkingClipboardTool(t, "xclip");
+
+  const { elapsedMs: primaryMs } = timed(() => manager._writePrimarySelection("dictated text"));
+  const { elapsedMs: clipboardMs } = timed(() => manager._writeClipboardTextAll("dictated text"));
+
+  assert.ok(primaryMs < 2500, `xclip -selection primary took ${primaryMs} ms`);
+  assert.ok(clipboardMs < 2500, `xclip -selection clipboard took ${clipboardMs} ms`);
 });
 
 // Stands in for `command -v` (only `installed` commands exist, and succeed) and for
@@ -1332,12 +2517,15 @@ test("niri pastes once wl-copy wrote the Wayland clipboard", async (t) => {
   ]);
 });
 
-// Linux refuses an argument of 128 KiB or more, which would hold back every Retry too.
-test("wl-copy takes text too long for an argument on stdin", async (t) => {
+// Arguments are readable by every account in /proc/<pid>/cmdline, for as long as
+// wl-copy owns the selection. Linux also refuses one of 128 KiB or more.
+test("wl-copy takes the text on stdin, never as an argument", async (t) => {
   const wlCopyCalls = [];
   const spawnSync = linuxClipboardToolsSpawnSync(new Set(["wl-copy"]));
   const manager = loadLinuxPasteManager(t, [], (command, args = [], options = {}) => {
-    if (command === "wl-copy") wlCopyCalls.push({ args, input: options.input });
+    if (command === "wl-copy") {
+      wlCopyCalls.push({ args, input: options.input, stdio: options.stdio });
+    }
     return spawnSync(command, args);
   });
   const longText = "x".repeat(128 * 1024);
@@ -1345,14 +2533,66 @@ test("wl-copy takes text too long for an argument on stdin", async (t) => {
   await withWaylandEnvironment("niri", async () => {
     await manager._pasteText("short");
     await manager._pasteText(longText);
+    manager._writeClipboardTextAll("selection capture");
   });
 
+  const stdio = ["pipe", "ignore", "ignore"];
   assert.deepEqual(wlCopyCalls, [
-    { args: ["--", "short"], input: undefined },
-    { args: ["--primary", "--", "short"], input: undefined },
-    { args: ["--type", "text/plain"], input: longText },
-    { args: ["--primary", "--type", "text/plain"], input: longText },
+    { args: ["--type", "text/plain"], input: "short", stdio },
+    { args: ["--primary", "--type", "text/plain"], input: "short", stdio },
+    { args: ["--type", "text/plain"], input: longText, stdio },
+    { args: ["--primary", "--type", "text/plain"], input: longText, stdio },
+    { args: ["--type", "text/plain"], input: "selection capture", stdio },
   ]);
+});
+
+// The same goes for xdotool's arguments, which pasteWith also logs.
+test("the xdotool type fallback for a terminal takes the text on stdin", async (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux" });
+  const { XDG_SESSION_TYPE, WAYLAND_DISPLAY } = process.env;
+  process.env.XDG_SESSION_TYPE = "x11";
+  delete process.env.WAYLAND_DISPLAY;
+  t.after(() => {
+    Object.defineProperty(process, "platform", platform);
+    if (XDG_SESSION_TYPE === undefined) delete process.env.XDG_SESSION_TYPE;
+    else process.env.XDG_SESSION_TYPE = XDG_SESSION_TYPE;
+    if (WAYLAND_DISPLAY !== undefined) process.env.WAYLAND_DISPLAY = WAYLAND_DISPLAY;
+  });
+  const calls = [];
+  const TestClipboardManager = loadClipboardManager({
+    // The paste chord fails, so the fallback types the text.
+    spawn: (command, args = []) => {
+      const call = { command, args, input: undefined };
+      calls.push(call);
+      const pasteProcess = new EventEmitter();
+      pasteProcess.stderr = new EventEmitter();
+      pasteProcess.stdout = new EventEmitter();
+      pasteProcess.stdin = { on() {}, end: (input) => (call.input = input) };
+      process.nextTick(() => pasteProcess.emit("close", args.includes("type") ? 0 : 1));
+      return pasteProcess;
+    },
+    spawnSync: (command, args = []) => {
+      const values = { getactivewindow: "123", getwindowclassname: "kitty", getwindowpid: "" };
+      return { status: 0, stdout: Buffer.from(values[args[0]] ?? "") };
+    },
+  });
+  const manager = new TestClipboardManager();
+  manager.commandExists = (command) => command === "xdotool";
+  manager.resolveLinuxFastPasteBinary = () => null;
+  manager._restoreClipboardAfterDelay = async () => {};
+  resetClipboard({ text: "dictated into a terminal" });
+
+  const result = await manager.pasteLinux(null);
+
+  assert.equal(result.method, "xdotool-type");
+  const typed = calls.at(-1);
+  assert.equal(typed.command, "xdotool");
+  assert.deepEqual(typed.args.slice(-4), ["type", "--clearmodifiers", "--file", "-"]);
+  assert.equal(typed.input, "dictated into a terminal");
+  for (const call of calls) {
+    assert.ok(!call.args.includes("dictated into a terminal"), "the text is never an argument");
+  }
 });
 
 // A write killed early holds the paste back where wl-copy is required, and 50 ms is
@@ -1805,6 +3045,7 @@ for (const [label, lines, delayMs] of [
     const result = await manager.pasteMacOS(ORIGINAL, { expectedClipboardText: "dictated text" });
     await result.restoreComplete;
 
+    assert.equal(await result.notRead, lines.includes("PASTE_NOT_READ"));
     assert.deepEqual(restores[0].options, sessionRestore(delayMs, calls[0]));
   });
 }
@@ -1946,6 +3187,94 @@ for (const [label, codes, commands] of [
   });
 }
 
+function onMacOS(t, systemVersion) {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const version = process.getSystemVersion;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  process.getSystemVersion = () => systemVersion;
+  t.after(() => {
+    Object.defineProperty(process, "platform", platform);
+    if (version) process.getSystemVersion = version;
+    else delete process.getSystemVersion;
+  });
+}
+
+test("macOS 27.3 accepts input-posting access for pasting and keeps the last verdict when the helper cannot answer", async (t) => {
+  onMacOS(t, "27.3");
+  const answers = [true, null, false];
+  const requests = [];
+  const TestClipboardManager = loadClipboardManager({
+    accessibility: false,
+    postEventAccess: async (request) => {
+      requests.push(request);
+      return answers.shift();
+    },
+  });
+  const manager = new TestClipboardManager();
+
+  assert.equal(await manager.checkAccessibilityPermissions(true), true);
+  assert.equal(await manager.checkAccessibilityPermissions(true), true);
+  assert.equal(await manager.checkAccessibilityPermissions(true), false);
+  assert.deepEqual(requests, [false, false, false]);
+});
+
+test("the first input-posting check after launch is retried once when the helper cannot answer", async (t) => {
+  onMacOS(t, "27.3");
+  const answers = [null, true, null, null];
+  let requests = 0;
+  const TestClipboardManager = loadClipboardManager({
+    accessibility: false,
+    postEventAccess: async () => {
+      requests += 1;
+      return answers.shift();
+    },
+  });
+  const manager = new TestClipboardManager();
+
+  assert.equal(await manager.checkAccessibilityPermissions(true), true);
+  assert.equal(requests, 2);
+  // With a verdict on record a silent helper costs one spawn, not two.
+  assert.equal(await manager.checkAccessibilityPermissions(true), true);
+  assert.equal(requests, 3);
+
+  const unanswered = new TestClipboardManager();
+  assert.equal(await unanswered.checkAccessibilityPermissions(true), false);
+});
+
+test("before macOS 27.3 the paste permission is assistive access alone, with no helper spawned", async (t) => {
+  onMacOS(t, "27.2");
+  let queried = false;
+  const TestClipboardManager = loadClipboardManager({
+    accessibility: false,
+    postEventAccess: async () => (queried = true),
+  });
+
+  assert.equal(await new TestClipboardManager().checkAccessibilityPermissions(true), false);
+  assert.equal(queried, false);
+});
+
+test("a failed paste under a macOS 27.3 picker grant is not handed to osascript, which that grant does not cover", async (t) => {
+  onMacOS(t, "27.3");
+  resetClipboard({ text: "previous clipboard" });
+  const calls = [];
+  const TestClipboardManager = loadClipboardManager({
+    accessibility: false,
+    spawn: createReadReportingSpawn(calls, { codes: [1] }),
+  });
+  const manager = new TestClipboardManager();
+  manager.resolveFastPasteBinary = () => FAST_PASTE;
+  manager.fastPastePath = FAST_PASTE;
+
+  await assert.rejects(manager.pasteMacOS(ORIGINAL, { expectedClipboardText: "dictated text" }));
+
+  assert.deepEqual(
+    calls.map((call) => call.command),
+    [FAST_PASTE]
+  );
+  assert.equal(manager.fastPastePath, FAST_PASTE);
+  assert.equal(fakeClipboard.text, "dictated text");
+});
+
 test("a binary that never reports ⌘V is not retried, since its report may be unread", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   resetClipboard({ text: "previous clipboard" });
@@ -1976,6 +3305,29 @@ function withDarwin(t) {
   Object.defineProperty(process, "platform", { value: "darwin" });
   t.after(() => Object.defineProperty(process, "platform", platform));
 }
+
+test("cancellation after successful macOS input preserves its normal clipboard restore delay", async (t) => {
+  withDarwin(t);
+  resetClipboard({ text: "previous clipboard" });
+  const calls = [];
+  let cancelled = false;
+  const spawn = createSuccessfulSpawn(calls);
+  const { manager, restores } = loadMacPasteManager((...args) => {
+    const child = spawn(...args);
+    cancelled = true;
+    return child;
+  });
+  manager.resolveFastPasteBinary = () => null;
+  const result = await manager._pasteText("dictated text", { isCancelled: () => cancelled });
+  await result.restoreComplete;
+  assert.notEqual(
+    result.pasted,
+    false,
+    "already dispatched input cannot be cancelled retroactively"
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(restores[0].options.delayMs, 450);
+});
 
 test("a restored macOS paste leaves the transcript to the binary alone", async (t) => {
   withDarwin(t);
@@ -2136,6 +3488,7 @@ test("intentional macOS clipboard fallback stays silent and does not throw", asy
   resetClipboard();
   const result = await manager._pasteText("manual text", { allowClipboardFallback: true });
   assert.equal(result.pasted, false);
+  assert.equal(result.reason, "accessibility-missing");
   assert.equal(fakeClipboard.text, "manual text");
 });
 
@@ -2170,8 +3523,8 @@ test("_writeClipboardWayland on KDE writes wl-copy (Wayland) and Electron's X11 
   });
 
   assert.deepEqual(
-    spawnSyncCalls.map((call) => [call.command, call.args]),
-    [["wl-copy", ["--", "dictated KDE text"]]]
+    spawnSyncCalls.map((call) => [call.command, call.args, call.input]),
+    [["wl-copy", ["--type", "text/plain"], "dictated KDE text"]]
   );
   assert.equal(fakeClipboard.text, "dictated KDE text");
 });
@@ -2215,8 +3568,545 @@ test("_writePrimarySelection on KDE mirrors wl-copy to Electron's X11 selection"
   });
 
   assert.deepEqual(
-    spawnSyncCalls.map((call) => [call.command, call.args]),
-    [["wl-copy", ["--primary", "--", "selection text"]]]
+    spawnSyncCalls.map((call) => [call.command, call.args, call.input]),
+    [["wl-copy", ["--primary", "--type", "text/plain"], "selection text"]]
   );
   assert.deepEqual(fakeClipboard.writes, [["writeText", "selection text", "selection"]]);
+});
+
+for (const change of ["application", "selection", "read-only", "sender", "unchanged"]) {
+  test(`caret delivery rechecks ${change} after the Linux modifier wait`, async (t) => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    t.after(() => Object.defineProperty(process, "platform", platform));
+    const calls = [];
+    const Manager = loadClipboardManager({ spawn: createSuccessfulSpawn(calls) });
+    const clipboardManager = new Manager();
+    clipboardManager.resolveLinuxFastPasteBinary = () => null;
+    clipboardManager.commandExists = (command) => command === "wtype";
+    clipboardManager._writeClipboardWayland = (text) => {
+      fakeClipboard.writeText(text);
+      return true;
+    };
+    clipboardManager._readWaylandClipboardText = () => fakeClipboard.text;
+    clipboardManager._readPrimarySelection = () => "";
+    clipboardManager._writePrimarySelection = () => true;
+    let finishWait;
+    let beginWait;
+    const waiting = new Promise((resolve) => (beginWait = resolve));
+    clipboardManager._awaitModifierRelease = () => {
+      beginWait();
+      return new Promise((resolve) => (finishWait = resolve));
+    };
+    let active = { kind: "atspi-pid", id: "42" };
+    let editable = true;
+    let senderFocused = false;
+    const SelectionManager = require("../../src/helpers/selectionManager");
+    const manager = new SelectionManager({
+      clipboardManager,
+      textEditMonitor: {
+        isFocusedEditable: async (target) =>
+          editable && target.pid === active.id ? "editable" : "not_editable",
+      },
+      platform: "linux",
+    });
+    manager._getLinuxTarget = async () => active;
+    manager._readLinuxAtspiSelection = async () => ({ status: "none", target: active });
+    manager._isTerminalPid = async () => active.id === "99";
+    resetClipboard({ text: "original clipboard" });
+    await withWaylandEnvironment("Sway", async () => {
+      await manager.captureTarget();
+      const capture = await manager.captureSelectedText({ probeEditable: true });
+      assert.equal(capture.status, "editable");
+      const pending = manager.pasteAtCapturedTarget(capture.sessionId, "Generated answer", {
+        webContents: { isFocused: () => senderFocused },
+      });
+      await waiting;
+      if (change === "application") active = { kind: "atspi-pid", id: "99" };
+      if (["selection", "read-only"].includes(change)) editable = false;
+      if (change === "sender") senderFocused = true;
+      finishWait({ state: "released", waitedMs: 400 });
+      assert.deepEqual(
+        await pending,
+        change === "unchanged" ? { success: true } : { success: false, code: "target_changed" }
+      );
+      assert.equal(calls.length, change === "unchanged" ? 1 : 0);
+      assert.equal(fakeClipboard.text, "original clipboard");
+    });
+  });
+}
+
+for (const allow of [false, true]) {
+  test(`portal waits for post-consent target validation (${allow ? "allowed" : "changed"})`, async () => {
+    const calls = [];
+    let portal;
+    let validations = 0;
+    const Manager = loadClipboardManager({
+      spawnSync: () => ({ status: 0, stdout: Buffer.from("portal-cancel-v1 portal-approval-v1") }),
+      spawn: (command, args) => {
+        calls.push({ command, args });
+        portal = new EventEmitter();
+        portal.stdout = new EventEmitter();
+        portal.stderr = new EventEmitter();
+        portal.stdin = {
+          on() {},
+          write(value) {
+            assert.equal(value, "1");
+            process.nextTick(() => portal.emit("close", 0));
+          },
+          end() {
+            process.nextTick(() => portal.emit("close", 7));
+          },
+        };
+        process.nextTick(() => portal.stdout.emit("data", "PASTE_READY\n"));
+        return portal;
+      },
+    });
+    const manager = new Manager();
+    manager._readPortalToken = () => null;
+    manager._savePortalToken = () => assert.fail("protocol lines are not restore tokens");
+    const controller = new AbortController();
+    const pending = manager._runPortalPaste("/mock/linux-paste", {
+      signal: controller.signal,
+      validateTarget: async () => ++validations === 1 || allow,
+    });
+    // A legacy implementation cannot authorize or refuse READY; make its failure bounded.
+    const deadline = setTimeout(() => portal.emit("close", 0), 100);
+    try {
+      if (allow) await pending;
+      else await assert.rejects(pending, { code: "PASTE_TARGET_CHANGED" });
+      assert.equal(validations, 2);
+      assert.ok(calls[0].args.includes("--await-paste-approval"));
+    } finally {
+      clearTimeout(deadline);
+    }
+  });
+}
+
+for (const [label, platform, backend] of [
+  ["macOS dispatch delay", "darwin", "osascript"],
+  ["macOS retry", "darwin", "retry"],
+  ["Windows fast-paste delay", "win32", "fast"],
+  ["Windows fallback", "win32", "fallback"],
+  ["Windows PowerShell delay", "win32", "powershell"],
+  ["Linux tool delay", "linux", "xdotool"],
+  ["Linux fallback", "linux", "fallback"],
+]) {
+  test(`caret delivery refuses focus drift during ${label}`, async (t) => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: platform });
+    t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+    const calls = [];
+    let active = true;
+    const failsFirst = ["retry", "fallback"].includes(backend);
+    const spawn = createSpawn(calls, failsFirst ? [platform === "darwin" ? 3 : 1] : []);
+    const Manager = loadClipboardManager({
+      spawn: (...args) => {
+        const child = spawn(...args);
+        if (failsFirst && calls.length === 1) setTimeout(() => (active = false), 0);
+        return child;
+      },
+      spawnSync: createSpawnSync([]),
+    });
+    const clipboardManager = new Manager();
+    clipboardManager.resolveFastPasteBinary = () =>
+      backend === "retry" ? "/mock/mac-paste" : null;
+    clipboardManager.resolveWindowsFastPasteBinary = () =>
+      ["fast", "fallback"].includes(backend) ? "/mock/windows-paste" : null;
+    clipboardManager.resolveLinuxFastPasteBinary = () =>
+      backend === "fallback" ? "/mock/linux-paste" : null;
+    clipboardManager.commandExists = (command) => command === "xdotool";
+    clipboardManager._isWayland = () => false;
+    const target =
+      platform === "darwin"
+        ? { kind: "mac-pid", pid: 42 }
+        : platform === "win32"
+          ? { kind: "win-hwnd", id: "42" }
+          : { kind: "atspi-pid", id: "42" };
+    const SelectionManager = require("../../src/helpers/selectionManager");
+    const manager = new SelectionManager({
+      clipboardManager,
+      textEditMonitor: {
+        isFocusedEditable: async () => "editable",
+        _readFrontmostPid: async () => (active ? 42 : 99),
+      },
+      platform,
+    });
+    manager._readCurrentSelection = async () => ({ status: "editable" });
+    manager._probeTarget = async () => (active ? target : { ...target, id: "99" });
+    manager.sessions.set("caret", { kind: "caret", target, expiresAt: Date.now() + 10000 });
+    resetClipboard({
+      text: "original",
+      html: "<b>original</b>",
+      formats: ["text/plain", "text/html"],
+    });
+    const pending = manager.pasteAtCapturedTarget("caret", "Generated answer");
+    if (!failsFirst) setTimeout(() => (active = false), 0);
+    assert.deepEqual(await pending, { success: false, code: "target_changed" });
+    assert.equal(
+      calls.length,
+      failsFirst ? 1 : 0,
+      "no delayed or fallback input is injected after focus moves"
+    );
+    assert.equal(fakeClipboard.text, "original");
+    assert.equal(fakeClipboard.html, "<b>original</b>");
+  });
+}
+
+for (const cancel of [false, true]) {
+  test(`caret revalidation ${cancel ? "cancellation" : "refusal"} preserves a newer clipboard`, async (t) => {
+    withDarwin(t);
+    const calls = [];
+    const Manager = loadClipboardManager({ spawn: createSuccessfulSpawn(calls) });
+    const clipboardManager = new Manager();
+    clipboardManager.resolveFastPasteBinary = () => null;
+    let finishProbe;
+    let beginProbe;
+    const probing = new Promise((resolve) => (beginProbe = resolve));
+    const SelectionManager = require("../../src/helpers/selectionManager");
+    const manager = new SelectionManager({
+      clipboardManager,
+      textEditMonitor: {
+        isFocusedEditable: () => {
+          beginProbe();
+          return new Promise((resolve) => (finishProbe = resolve));
+        },
+        _readFrontmostPid: async () => 42,
+      },
+      platform: "darwin",
+    });
+    manager.sessions.set("caret", {
+      kind: "caret",
+      target: { kind: "mac-pid", pid: 42 },
+      expiresAt: Date.now() + 10000,
+    });
+    manager._readCurrentSelection = async () => ({ status: "editable" });
+    resetClipboard({ text: "original" });
+    const pending = manager.pasteAtCapturedTarget("caret", "Generated answer");
+    await probing;
+    fakeClipboard.writeText("copied meanwhile");
+    if (cancel) manager.cancelSelectionEdit("caret");
+    finishProbe(cancel ? "editable" : "not_editable");
+    assert.deepEqual(await pending, {
+      success: false,
+      code: cancel ? "cancelled" : "target_changed",
+    });
+    assert.deepEqual(calls, []);
+    assert.equal(fakeClipboard.text, "copied meanwhile");
+  });
+}
+
+test("a guarded portal refuses helpers that cannot wait for target approval", async () => {
+  const calls = [];
+  const Manager = loadClipboardManager({
+    spawn: createSuccessfulSpawn(calls),
+    spawnSync: () => ({ status: 0, stdout: Buffer.from("portal-cancel-v1") }),
+  });
+  const manager = new Manager();
+  await assert.rejects(
+    manager._runPortalPaste("/mock/old-paste", {
+      signal: new AbortController().signal,
+      validateTarget: async () => true,
+    }),
+    /portal-cancellation-unavailable/
+  );
+  assert.deepEqual(calls, []);
+});
+
+for (const [session, withEnvironment] of [
+  ["X11", withX11Environment],
+  [
+    "XWayland",
+    (callback) =>
+      withWaylandEnvironment("Unknown", () => {
+        process.env.DISPLAY = ":0";
+        return callback();
+      }),
+  ],
+]) {
+  for (const native of [false, true]) {
+    test(`guarded ${session} ${native ? "XTest" : "xdotool"} paste cannot reactivate a stale window`, async () => {
+      const calls = [];
+      const probes = [];
+      const Manager = loadClipboardManager({
+        spawn: createSuccessfulSpawn(calls),
+        spawnSync: (_command, args) => {
+          probes.push(args);
+          return {
+            status: 0,
+            stdout: Buffer.from(args[0] === "getactivewindow" ? "99" : "editor"),
+          };
+        },
+      });
+      const manager = new Manager();
+      manager.commandExists = (command) => command === "xdotool";
+      manager.resolveLinuxFastPasteBinary = () => (native ? "/mock/linux-paste" : null);
+      manager.uinputTimedOut = true; // Force the XWayland fallback when using the native helper.
+
+      const result = await withEnvironment(() =>
+        manager.pasteLinux(null, { validateTarget: async () => true })
+      );
+
+      assert.equal(
+        result.method,
+        native ? (session === "X11" ? "xtest" : "xtest-xwayland") : "xdotool"
+      );
+      if (session === "XWayland") assert.deepEqual(probes, []);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].args.includes("--window"), false);
+      assert.equal(calls[0].args.includes("windowactivate"), false);
+    });
+  }
+}
+
+test("a portal whose helper closes during validation never receives a late approval", async () => {
+  let child;
+  let finishValidation;
+  let validationStarted;
+  const started = new Promise((resolve) => (validationStarted = resolve));
+  let validations = 0;
+  const Manager = loadClipboardManager({
+    spawnSync: () => ({ status: 0, stdout: Buffer.from("portal-cancel-v1 portal-approval-v1") }),
+    spawn: () => {
+      child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = {
+        on() {},
+        end() {},
+        write() {
+          assert.fail("closed helper must not receive approval");
+        },
+      };
+      process.nextTick(() => child.stdout.emit("data", "PASTE_READY\n"));
+      return child;
+    },
+  });
+  const manager = new Manager();
+  manager._readPortalToken = () => null;
+  const pending = manager._runPortalPaste("/mock/linux-paste", {
+    validateTarget: async () => {
+      if (++validations === 1) return true;
+      validationStarted();
+      return new Promise((resolve) => (finishValidation = resolve));
+    },
+  });
+  const rejected = assert.rejects(pending, { code: "PASTE_CANCELLED" });
+  await started;
+  child.emit("close", 7);
+  await rejected;
+  finishValidation(true);
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("Hyprland detects Cursor through hyprctl pid and uses Shift+Insert without probing xdotool", async (t) => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux" });
+  t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+
+  const calls = [];
+  const Manager = loadClipboardManager({
+    spawn: createSuccessfulSpawn(calls),
+    spawnSync(command, args) {
+      calls.push({ command, args });
+      if (command === "hyprctl" && args[0] === "activewindow") {
+        return {
+          status: 0,
+          stdout: Buffer.from(JSON.stringify({ class: "cursor", pid: 4242 })),
+        };
+      }
+      return { status: 0, stdout: Buffer.from("") };
+    },
+    fsOverrides: {
+      readFileSync: (filePath, ...args) =>
+        filePath === "/proc/4242/comm" ? "cursor\n" : fs.readFileSync(filePath, ...args),
+      readlinkSync: () => "/opt/Cursor/cursor",
+      existsSync: (filePath) => filePath === path.normalize("/opt/Cursor/resources/app.asar"),
+    },
+  });
+  const manager = new Manager();
+  manager.commandExists = (command) => ["hyprctl", "wtype", "xdotool"].includes(command);
+  manager.resolveLinuxFastPasteBinary = () => null;
+
+  await withWaylandEnvironment("Hyprland", async () => {
+    process.env.HYPRLAND_INSTANCE_SIGNATURE = "test-sig";
+    process.env.DISPLAY = ":0";
+    try {
+      const result = await manager.pasteLinux(null);
+      assert.equal(result.method, "wtype");
+    } finally {
+      delete process.env.HYPRLAND_INSTANCE_SIGNATURE;
+    }
+  });
+
+  assert.equal(
+    calls.some((call) => call.command === "xdotool"),
+    false,
+    "xdotool must not be probed preemptively on Hyprland Wayland"
+  );
+  assert.deepEqual(calls.find((call) => call.command === "wtype")?.args, [
+    "-M",
+    "shift",
+    "-k",
+    "Insert",
+    "-m",
+    "shift",
+  ]);
+});
+
+test("macOS transientTranscript paste without restoreClipboard still passes session and stdin text to macos-fast-paste", async (t) => {
+  withDarwin(t);
+  const spawned = [];
+  const Manager = loadClipboardManager({
+    spawn(command, args) {
+      const { EventEmitter } = require("events");
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      let stdinText = "";
+      child.stdin = {
+        on() {},
+        end(chunk = "") {
+          stdinText += String(chunk);
+        },
+      };
+      child.kill = () => {};
+      const entry = { command, args, getStdin: () => stdinText };
+      spawned.push(entry);
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("PASTE_POSTED\nPASTE_READ 12\n"));
+        child.emit("close", 0);
+      });
+      return child;
+    },
+  });
+  const manager = new Manager();
+  manager.resolveFastPasteBinary = () => "/mock/macos-fast-paste";
+  manager.checkAccessibilityPermissions = async () => true;
+  resetClipboard({ text: "prior-clipboard" });
+
+  const result = await manager._pasteText("Explain this screenshot", {
+    restoreClipboard: false,
+    transientTranscript: true,
+    silentAccessibilityCheck: true,
+  });
+  await result.restoreComplete;
+
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].command, "/mock/macos-fast-paste");
+  assert.equal(spawned[0].args[0], "--await-read");
+  assert.equal(spawned[0].args[2], "--session");
+  assert.ok(spawned[0].args[3]);
+  assert.equal(spawned[0].getStdin(), "Explain this screenshot");
+  assert.equal(result.session, spawned[0].args[3]);
+});
+
+test("_pasteImageAndText places unpasted transcript on clipboard and forwards reason when text paste fails", async (t) => {
+  withDarwin(t);
+  const Manager = loadClipboardManager();
+  const manager = new Manager();
+  manager.checkAccessibilityPermissions = async () => true;
+  manager._sendRawPasteShortcut = async () => ({ pasted: true });
+  manager._pasteText = async () => ({
+    pasted: false,
+    reason: "target-changed",
+    restoreComplete: Promise.resolve(),
+  });
+  resetClipboard({ text: "prior-clipboard" });
+
+  const samplePng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2m8AAAAASUVORK5CYII=",
+    "base64"
+  );
+  const result = await manager._pasteImageAndText({
+    pngBuffer: samplePng,
+    transcript: "Fix the button spacing",
+    autoSubmit: true,
+    allowClipboardFallback: true,
+    imageSettleMs: 0,
+  });
+
+  assert.equal(result.pasted, false);
+  assert.equal(result.autoSubmitted, false);
+  assert.equal(result.reason, "target-changed");
+  assert.equal(fakeClipboard.text, "Fix the button spacing");
+});
+
+test("_pasteImageAndText retries once via onPasteNotRead on PASTE_NOT_READ and preserves clipboard if still unread", async (t) => {
+  withDarwin(t);
+  const Manager = loadClipboardManager();
+  const manager = new Manager();
+  manager.checkAccessibilityPermissions = async () => true;
+  manager._sendRawPasteShortcut = async () => ({ pasted: true });
+  manager.pressEnter = async () => true;
+
+  const samplePng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2m8AAAAASUVORK5CYII=",
+    "base64"
+  );
+
+  // Case 1: First paste gets PASTE_NOT_READ, onPasteNotRead focuses chat input, second paste succeeds.
+  let attempts = 0;
+  let focusCalls = 0;
+  manager._pasteText = async () => {
+    attempts += 1;
+    return {
+      pasted: true,
+      readVerdict: Promise.resolve(attempts === 1 ? "PASTE_NOT_READ" : "PASTE_READ 18"),
+      restoreComplete: Promise.resolve(),
+    };
+  };
+  resetClipboard({ text: "prior-clipboard" });
+  const recovered = await manager._pasteImageAndText({
+    pngBuffer: samplePng,
+    transcript: "Check this layout",
+    autoSubmit: true,
+    allowClipboardFallback: true,
+    imageSettleMs: 0,
+    onPasteNotRead: async () => {
+      focusCalls += 1;
+      return true;
+    },
+  });
+  assert.equal(focusCalls, 1);
+  assert.equal(attempts, 2);
+  assert.equal(recovered.pasted, true);
+  assert.equal(recovered.autoSubmitted, true);
+
+  // Case 2: Still PASTE_NOT_READ after retry -> does not press Enter, does not restore/wipe clipboard.
+  attempts = 0;
+  focusCalls = 0;
+  let enterPressed = false;
+  manager.pressEnter = async () => {
+    enterPressed = true;
+    return true;
+  };
+  manager._pasteText = async () => {
+    attempts += 1;
+    return {
+      pasted: true,
+      readVerdict: Promise.resolve("PASTE_NOT_READ"),
+      restoreComplete: Promise.resolve(),
+    };
+  };
+  resetClipboard({ text: "prior-clipboard" });
+  const unread = await manager._pasteImageAndText({
+    pngBuffer: samplePng,
+    transcript: "Still no focused box",
+    autoSubmit: true,
+    allowClipboardFallback: true,
+    imageSettleMs: 0,
+    onPasteNotRead: async () => {
+      focusCalls += 1;
+      return true;
+    },
+  });
+  assert.equal(focusCalls, 1);
+  assert.equal(attempts, 2);
+  assert.equal(enterPressed, false);
+  assert.equal(unread.pasted, false);
+  assert.equal(unread.autoSubmitted, false);
+  assert.equal(unread.reason, "paste-not-read");
+  assert.equal(fakeClipboard.text, "Still no focused box");
+  assert.ok(fakeClipboard.image);
 });

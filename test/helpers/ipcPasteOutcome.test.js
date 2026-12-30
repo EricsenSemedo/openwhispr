@@ -1,3 +1,4 @@
+const { withDevicePolicy } = require("./harness/devicePolicy");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
@@ -72,9 +73,11 @@ test.before(() => {
     selectionManager: null,
   };
   Ctor.prototype.setupHandlers.call(
-    new Proxy(target, {
-      get: (value, property) => (property in value ? value[property] : anything()),
-    })
+    withDevicePolicy(
+      new Proxy(target, {
+        get: (value, property) => (property in value ? value[property] : anything()),
+      })
+    )
   );
   assert.ok(handlers.get("paste-text"), "paste-text must be registered");
 });
@@ -142,8 +145,8 @@ test("paste-text on Linux hands back the keyboard the assistant panel took befor
           isFocused: () => true,
           blur: () => order.push("blur"),
         },
-        // blur() leaves X focus on the Linux pill, so the paste would land in
-        // the panel instead of the user's app.
+        // blur() leaves X focus on the Linux pill, so the paste would land
+        // there instead of the user's app.
         returnLinuxKeyboardFocus: () => order.push("return"),
       };
       target.clipboardManager = {
@@ -286,6 +289,51 @@ test("Accessibility settings opens the macOS system pane and reports launch fail
   });
 });
 
+test("macOS 27.3 opens Privacy & Security and requests input-posting access", async (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const version = process.getSystemVersion;
+  const clipboardManager = target.clipboardManager;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  process.getSystemVersion = () => "27.3";
+  t.after(() => {
+    Object.defineProperty(process, "platform", platform);
+    if (version) process.getSystemVersion = version;
+    else delete process.getSystemVersion;
+    target.clipboardManager = clipboardManager;
+    delete electronStub.shell.openExternal;
+  });
+  const actions = [];
+  electronStub.shell.openExternal = async (url) => actions.push(url);
+  target.clipboardManager = {
+    requestPostEventAccess: () => actions.push("request"),
+  };
+
+  assert.deepEqual(await handlers.get("open-accessibility-settings")(), { success: true });
+  assert.deepEqual(actions, [
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
+    "request",
+  ]);
+
+  // Only the app-control grant moved to the picker; other panes keep their links.
+  actions.length = 0;
+  assert.deepEqual(await handlers.get("open-microphone-settings")(), { success: true });
+  assert.deepEqual(actions, [
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+  ]);
+});
+
+test("paste-text identifies a missing-Accessibility fallback without turning it into an error", async () => {
+  target.windowManager = { isOnboardingDemoActive: () => false };
+  target.clipboardManager = {
+    pasteText: async () => ({ pasted: false, reason: "accessibility-missing" }),
+  };
+  assert.deepEqual(await handlers.get("paste-text")({ sender: {} }, "synthetic text"), {
+    success: true,
+    pasted: false,
+    reason: "accessibility-missing",
+  });
+});
+
 test("raw paste skips smart spacing and AutoLearn", async (t) => {
   const originalSetTimeout = global.setTimeout;
   t.after(() => {
@@ -370,146 +418,205 @@ test("raw paste still hands focus back on Linux and Windows", async () => {
   }
 });
 
-async function onPlatform(platform, run) {
+test("only an explicit Insert gives up panel focus, then validates the original session", async () => {
+  const actions = [];
+  const sender = { mainFrame: {} };
+  const event = { sender, senderFrame: sender.mainFrame };
+  target.windowManager = {
+    agentWindow: {
+      window: {
+        webContents: sender,
+        isDestroyed: () => false,
+        isFocused: () => true,
+        blur: () => actions.push("blur"),
+      },
+    },
+  };
+  target.selectionManager = {
+    captureSelectedText: async (options) => {
+      actions.push(options);
+      return { status: "editable", sessionId: "original" };
+    },
+    pasteAtCapturedTarget: async (id, text, { webContents }) => {
+      assert.equal(webContents, sender);
+      actions.push([id, text]);
+      return { success: false, code: "target_changed" };
+    },
+  };
+  const capture = await handlers.get("capture-selected-text")(event, { probeEditable: true });
+  const paste = handlers.get("paste-at-captured-target");
+  await paste(event, capture.sessionId, "Automatic");
+  const result = await paste(event, capture.sessionId, "Manual", { manual: true });
+  assert.deepEqual(result, { success: false, code: "target_changed" });
+  assert.deepEqual(actions, [
+    { assistant: true, probeEditable: true },
+    ["original", "Automatic"],
+    "blur",
+    ["original", "Manual"],
+  ]);
+});
+
+test("manual Insert waits for async panel blur before selectionManager checks webContents.isFocused()", async () => {
+  const { EventEmitter } = require("events");
+  const panel = new EventEmitter();
+  let focused = true;
+  const sender = {
+    mainFrame: {},
+    isDestroyed: () => false,
+    isFocused: () => focused,
+  };
+  const event = { sender, senderFrame: sender.mainFrame };
+  Object.assign(panel, {
+    webContents: sender,
+    isDestroyed: () => false,
+    isFocused: () => focused,
+    blur: () => {
+      setTimeout(() => {
+        focused = false;
+        panel.emit("blur");
+      }, 10);
+    },
+  });
+  let focusedAtPaste = null;
+  target.windowManager = { agentWindow: { window: panel } };
+  target.selectionManager = {
+    hasCaretSession: (id) => id === "valid-session",
+    pasteAtCapturedTarget: async (_id, _text, { webContents }) => {
+      focusedAtPaste = webContents.isFocused();
+      return { success: !focusedAtPaste };
+    },
+  };
+  const paste = handlers.get("paste-at-captured-target");
+  // Expired session must not blur the panel.
+  await paste(event, "expired-session", "Manual", { manual: true });
+  assert.equal(focused, true);
+
+  const result = await paste(event, "valid-session", "Manual", { manual: true });
+  assert.equal(focusedAtPaste, false);
+  assert.deepEqual(result, { success: true });
+});
+
+test("manual Insert on Linux and Windows delegates focus release to agentWindow._setKeyboardFocus(false)", async () => {
   const original = Object.getOwnPropertyDescriptor(process, "platform");
-  Object.defineProperty(process, "platform", { value: platform, configurable: true });
   try {
-    return await run();
+    for (const platform of ["linux", "win32"]) {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      const calls = [];
+      let focused = true;
+      const sender = {
+        mainFrame: {},
+        isDestroyed: () => false,
+        isFocused: () => focused,
+      };
+      const event = { sender, senderFrame: sender.mainFrame };
+      target.windowManager = {
+        agentWindow: {
+          window: {
+            webContents: sender,
+            isDestroyed: () => false,
+            isFocused: () => focused,
+            blur: () => calls.push("raw-blur"),
+          },
+          _setKeyboardFocus: (val, opts) => {
+            calls.push(["setKeyboardFocus", val, Boolean(opts?.force)]);
+            focused = val;
+          },
+        },
+      };
+      target.selectionManager = {
+        hasCaretSession: () => true,
+        pasteAtCapturedTarget: async (_id, _text, { webContents }) => ({
+          success: !webContents.isFocused(),
+        }),
+      };
+      const result = await handlers.get("paste-at-captured-target")(event, "s1", "Hi", {
+        manual: true,
+      });
+      assert.deepEqual(calls, [["setKeyboardFocus", false, true]], platform);
+      assert.deepEqual(result, { success: true }, platform);
+    }
   } finally {
     Object.defineProperty(process, "platform", original);
   }
-}
-
-test("Paste into app pastes nothing when the panel has no app to paste into", async () => {
-  let pasted = 0;
-  target.windowManager = {
-    isOnboardingDemoActive: () => false,
-    assistantPasteTarget: { current: async () => null },
-  };
-  target.clipboardManager = { pasteText: async () => (pasted += 1) };
-
-  const result = await handlers.get("paste-text")({ sender: {} }, "ls -la", {
-    raw: true,
-    assistantTarget: true,
-  });
-
-  assert.deepEqual(result, { success: false, pasted: false, reason: "no-target" });
-  assert.equal(pasted, 0);
 });
 
-test("Paste into app on macOS brings forward the command's app, never the last dictation's", async (t) => {
-  t.after(() => {
-    target.textEditMonitor = null;
-  });
-  const activated = [];
-  const pastes = [];
-  target.textEditMonitor = {
-    lastTargetPid: 111,
-    activateTargetPid: async () => assert.fail("must not use the last dictation's app"),
-    activatePid: async (pid) => {
-      activated.push(pid);
-      return pid === 222;
-    },
-  };
-  target.windowManager = {
-    isOnboardingDemoActive: () => false,
-    assistantPasteTarget: { current: async () => ({ pid: 222 }) },
-  };
-  target.clipboardManager = { pasteText: async (text) => pastes.push(text) };
+test("AgentWindowManager._setKeyboardFocus(false, { force: true }) releases focus even when keyboardFocus is false on win32 and linux", () => {
+  const { AgentWindowManager } = require("../../src/helpers/agentWindowManager");
+  for (const platform of ["win32", "linux"]) {
+    const actions = [];
+    const manager = new AgentWindowManager({}, { platform });
+    manager.keyboardFocus = false;
+    manager.window = {
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isFocused: () => true,
+      blur: () => actions.push("blur"),
+      setFocusable: (v) => actions.push(["setFocusable", v]),
+      hide: () => actions.push("hide"),
+      showInactive: () => actions.push("showInactive"),
+    };
+    // Without force, an already-untracked keyboardFocus state stays a no-op.
+    manager._setKeyboardFocus(false);
+    assert.deepEqual(actions, [], `${platform} non-forced release must be a no-op`);
 
-  await onPlatform("darwin", async () => {
-    const ok = await handlers.get("paste-text")({ sender: {} }, "ls -la", {
-      raw: true,
-      assistantTarget: true,
-    });
-    assert.deepEqual(ok, { success: true, pasted: true });
-
-    // The app quit or can't come forward: what is in front isn't it.
-    target.windowManager.assistantPasteTarget = { current: async () => ({ pid: 333 }) };
-    const refused = await handlers.get("paste-text")({ sender: {} }, "ls -la", {
-      raw: true,
-      assistantTarget: true,
-    });
-    assert.deepEqual(refused, { success: false, pasted: false, reason: "no-target" });
-  });
-
-  assert.deepEqual(activated, [222, 333]);
-  assert.deepEqual(pastes, ["ls -la"]);
+    // With force (manual Insert), OS focus is still released back to the target app.
+    manager._setKeyboardFocus(false, { force: true });
+    if (platform === "win32") {
+      assert.deepEqual(actions, ["blur", ["setFocusable", false]]);
+    } else {
+      assert.deepEqual(actions, [["setFocusable", false], "hide", "showInactive"]);
+    }
+  }
 });
 
-test("Paste into app on Windows restores the command's window", async () => {
-  const options = [];
-  let inFront = true;
-  target.selectionManager = {
-    getWinTarget: async () => assert.fail("must not use the last dictation's window"),
-  };
-  target.windowManager = {
-    isOnboardingDemoActive: () => false,
-    assistantPasteTarget: {
-      current: async () => ({ window: { kind: "win-hwnd", id: "0xbeef", exeName: "pwsh.exe" } }),
-      isInFront: async () => inFront,
-    },
-  };
-  target.clipboardManager = {
-    pasteText: async (_text, pasteOptions) => options.push(pasteOptions),
-  };
-  const paste = () =>
-    handlers.get("paste-text")({ sender: {} }, "dir", { raw: true, assistantTarget: true });
+test("manual Insert polls webContents.isFocused() until focus drops on darwin and linux without waiting for a blur event", async () => {
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  try {
+    for (const platform of ["darwin", "linux"]) {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      let focused = true;
+      const sender = {
+        mainFrame: {},
+        isDestroyed: () => false,
+        isFocused: () => focused,
+      };
+      const event = { sender, senderFrame: sender.mainFrame };
+      const dropFocusLater = () => {
+        setTimeout(() => {
+          focused = false;
+        }, 35);
+      };
+      target.windowManager = {
+        agentWindow: {
+          window: {
+            webContents: sender,
+            isDestroyed: () => false,
+            isFocused: () => focused,
+            blur: dropFocusLater,
+          },
+          _setKeyboardFocus: dropFocusLater,
+        },
+      };
+      let focusedAtPaste = null;
+      target.selectionManager = {
+        hasCaretSession: () => true,
+        pasteAtCapturedTarget: async (_id, _text, { webContents }) => {
+          focusedAtPaste = webContents.isFocused();
+          return { success: !focusedAtPaste };
+        },
+      };
 
-  await onPlatform("win32", async () => {
-    assert.deepEqual(await paste(), { success: true, pasted: true });
-    // The window was closed, or Windows refused to bring it forward: the helper would
-    // paste into whatever is in front instead.
-    inFront = false;
-    assert.deepEqual(await paste(), { success: false, pasted: false, reason: "no-target" });
-  });
-  target.selectionManager = null;
+      const start = Date.now();
+      const result = await handlers.get("paste-at-captured-target")(event, "s-poll", "Hi", {
+        manual: true,
+      });
+      const elapsed = Date.now() - start;
 
-  assert.equal(options.length, 1);
-  assert.equal(options[0].targetWindow, "0xbeef");
-  assert.equal("assistantTarget" in options[0], false);
-});
-
-test("Paste into app on Linux pastes only once focus is back on the command's app", async () => {
-  let pasted = 0;
-  let focused = false;
-  target.windowManager = {
-    isOnboardingDemoActive: () => false,
-    assistantPasteTarget: {
-      current: async () => ({ window: { kind: "x11-window", id: "7" } }),
-      isInFront: async () => focused,
-    },
-  };
-  target.clipboardManager = { pasteText: async () => (pasted += 1) };
-  const paste = () =>
-    handlers.get("paste-text")({ sender: {} }, "ls", { raw: true, assistantTarget: true });
-
-  await onPlatform("linux", async () => {
-    assert.deepEqual(await paste(), { success: false, pasted: false, reason: "no-target" });
-    focused = true;
-    assert.deepEqual(await paste(), { success: true, pasted: true });
-  });
-
-  assert.equal(pasted, 1);
-});
-
-test("only the dictation window can adopt or forget the panel's paste target", async () => {
-  const handler = handlers.get("assistant-paste-target");
-  const calls = [];
-  const webContents = {};
-  target.windowManager = {
-    mainWindow: { webContents },
-    assistantPasteTarget: {
-      adopt: async () => {
-        calls.push("adopt");
-        return true;
-      },
-      clear: () => calls.push("clear"),
-    },
-  };
-
-  assert.equal(await handler({ sender: {} }, "adopt"), false);
-  assert.equal(await handler({ sender: webContents }, "adopt"), true);
-  assert.equal(await handler({ sender: webContents }, "forget"), false);
-  assert.deepEqual(calls, ["adopt", "clear"]);
+      assert.equal(focusedAtPaste, false, `${platform} must wait for webContents focus to settle`);
+      assert.deepEqual(result, { success: true }, platform);
+      assert.ok(elapsed < 220, `${platform} must exit polling promptly once unfocused (${elapsed}ms)`);
+    }
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
 });

@@ -21,6 +21,10 @@ export interface SharedHintWords {
   readonly suppressedPersonal?: readonly string[];
 }
 
+export interface ScopedSharedHintWords extends SharedHintWords {
+  readonly accountId?: string;
+}
+
 // Shared by every "no shared words" answer, so frozen: a caller that pushed into
 // it would leak words into every later fallback.
 export const EMPTY_SHARED_HINTS: SharedHintWords = Object.freeze({
@@ -158,13 +162,12 @@ export function selectAppliedSharedWords(
       suppressedPersonal: settings?.sharedDictionaryHints?.suppressedPersonal,
     },
   };
-  // Decoder prompts are a stricter subset of the keyword list. Keyterms can
-  // skip overlong words, and LLM paths differ on whether triggers participate.
+  // Decoder prompts are a stricter subset of the keyword list, and keyterms
+  // can skip overlong words.
   const promptKeys = new Set(
     [
       ...getKeytermDictionaryWords(promptSettings),
       ...getKeywordDictionaryWords(promptSettings),
-      ...getLlmDictionaryWords(promptSettings, { includeTriggers: true }),
       ...getLlmDictionaryWords(promptSettings, { includeTriggers: false }),
     ].map(dictionaryWordKey)
   );

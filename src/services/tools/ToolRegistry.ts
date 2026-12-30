@@ -1,15 +1,22 @@
 import { jsonSchema } from "ai";
 import type { Tool, ToolExecutionOptions } from "ai";
+import type { InteractionRecord } from "../../types/agentInteractions";
+import type { ChatImageAttachment } from "../../components/chat/types";
 
 export interface ToolResult {
   success: boolean;
   data: unknown;
   displayText: string;
+  /** Locally rendered evidence answer; never accepted from the model or saved as tool metadata. */
+  renderedAnswer?: { key: string; content: string };
 }
 
-export interface HoldDeliveryOptions {
-  /** The tool may have put user content on the clipboard; don't copy the answer over it. */
-  preserveClipboard?: boolean;
+export interface CompletedActionOutcome {
+  status: "sent" | "unknown" | "draft_opened";
+  url?: string;
+  reference?: string;
+  destination?: string;
+  chosenOnCard?: boolean;
 }
 
 /**
@@ -22,14 +29,11 @@ export interface ToolExecutionContext {
   toolCallId: string;
   /** Aborts when the turn is cancelled or its conversation ends. */
   signal: AbortSignal;
-  /** Tells the chat surface an approval card needs the user's attention. */
+  /** The chat keeps ownership until a started note write and its receipt settle. */
+  holdForNoteReceipt?: (completion: Promise<unknown>) => void;
+  /** Called before the first card or local mutation, never during sharing lookups. */
+  onNoteWrite?: () => void;
   onApprovalRequested: () => void;
-  /**
-   * The turn's answer must stay in the chat surface instead of being pasted at
-   * the user's caret: the tool opened something outside the app or needs the
-   * user to answer.
-   */
-  onHoldDelivery: (options?: HoldDeliveryOptions) => void;
   /**
    * Counts one use of `key` in this turn and reports whether it stays within
    * `limit`, so a tool can cap what one turn does (drafts opened, clipboard
@@ -38,6 +42,21 @@ export interface ToolExecutionContext {
   claimTurnSlot: (key: string, limit: number) => boolean;
   /** Gives back a claimed use of `key` whose action never happened. */
   releaseTurnSlot: (key: string) => void;
+  /** Tells the chat this call now waits on the user (pending), or no longer does (settled). */
+  onInteraction: (record: InteractionRecord) => void;
+  /** Shows the model an image (a screenshot the user allowed) from its next step on. */
+  attachImage: (image: ChatImageAttachment) => void;
+  /**
+   * Claims the send with this key for this call: false when this request
+   * already made it (or may have), or the same call is running now.
+   */
+  claimAction: (actionKey: string) => boolean;
+  /** Gives back a claim; completed actions are recorded under their final key. */
+  releaseAction: (actionKey: string) => void;
+  /** Records a claimed send that happened or may have, on its tool call. */
+  recordCompletedAction: (actionKey: string, outcome?: CompletedActionOutcome) => void;
+  /** Whether an earlier request in this conversation made this send (the user may want it again). */
+  sentEarlier: (actionKey: string) => boolean;
 }
 
 export interface ToolDefinition {
@@ -49,6 +68,8 @@ export interface ToolDefinition {
   promptInstruction?: string;
   /** Set on every connector tool: the connector rules join the prompt when any is offered. */
   connectorId?: string;
+  /** The user must connect a service before this tool can run. */
+  connectionRequired?: boolean;
   execute: (args: Record<string, unknown>, context?: ToolExecutionContext) => Promise<ToolResult>;
 }
 
@@ -78,10 +99,14 @@ export function executeTool(
   return new Promise((resolve, reject) => {
     const settleAborted = () => resolve(ABORTED_RESULT);
     signal.addEventListener("abort", settleAborted, { once: true });
-    def
-      .execute(args, context)
-      // A cancelled turn releases immediately, but an approved write may still commit.
-      .then(recordResult)
+    if (context?.holdForNoteReceipt) {
+      context.onNoteWrite = () => {
+        context.onNoteWrite = undefined;
+        context.holdForNoteReceipt?.(Promise.resolve().then(() => completion));
+      };
+    }
+    const completion = def.execute(args, context).then(recordResult);
+    completion
       .then(resolve, reject)
       .finally(() => signal.removeEventListener("abort", settleAborted));
   });
@@ -108,7 +133,12 @@ export class ToolRegistry {
    */
   toAISDKFormat(
     createContext?: (toolCallId: string, abortSignal?: AbortSignal) => ToolExecutionContext,
-    onDisplayText?: (toolCallId: string, displayText: string, result: ToolResult) => void
+    onDisplayText?: (
+      toolCallId: string,
+      displayText: string,
+      result: ToolResult,
+      toolName: string
+    ) => void
   ): Record<string, Tool> {
     const result: Record<string, Tool> = {};
     for (const def of this.getAll()) {
@@ -121,7 +151,7 @@ export class ToolRegistry {
               def,
               args as Record<string, unknown>,
               createContext?.(options.toolCallId, options.abortSignal),
-              (result) => onDisplayText?.(options.toolCallId, result.displayText, result)
+              (result) => onDisplayText?.(options.toolCallId, result.displayText, result, def.name)
             );
             return toolResult.success ? toolResult.data : { error: toolResult.displayText };
           } catch (error) {

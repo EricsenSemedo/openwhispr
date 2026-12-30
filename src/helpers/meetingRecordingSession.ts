@@ -13,7 +13,7 @@ export function canStopMeetingRecordingSession(
   return expectedSessionId == null || activeSessionId === expectedSessionId;
 }
 
-export function requestMeetingRecordingAutoEnd(
+export function requestMeetingRecordingStop(
   payload: { sessionId?: unknown } | null | undefined,
   stopRecording: (sessionId: string) => unknown,
   onError: (error: unknown, sessionId: string) => void
@@ -176,15 +176,20 @@ export function createMeetingRecordingStartCoordinator(): MeetingRecordingStartC
   };
 
   const cancelActiveStart = (expectedSessionId?: string | null): Promise<void> | null => {
-    if (
-      !activeStart ||
-      activeStart.committed ||
-      (expectedSessionId != null && activeStart.sessionId !== expectedSessionId)
-    ) {
+    if (expectedSessionId != null && activeStart?.sessionId !== expectedSessionId) {
+      const queued = pendingStarts.find((operation) => operation.sessionId === expectedSessionId);
+      if (!queued) return null;
+      queued.canceled = true;
+      return queued.settled;
+    }
+    if (!activeStart || activeStart.committed) {
       return null;
     }
 
     activeStart.canceled = true;
+    if (expectedSessionId == null) {
+      for (const pending of pendingStarts) pending.canceled = true;
+    }
     for (const release of activeStart.cancelReleases.splice(0)) release();
     return activeStart.settled;
   };

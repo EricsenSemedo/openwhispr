@@ -1,4 +1,6 @@
+const { withDevicePolicy } = require("./harness/devicePolicy");
 const test = require("node:test");
+const { disposeIpcServices } = require("./harness/ipcServices");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const Module = require("node:module");
@@ -65,6 +67,19 @@ function anything() {
 Module._load = function loadWithMocks(request, parent, isMain) {
   if (request === "electron") return electronStub;
   if (parent?.filename === handlersModulePath) {
+    if (request === "./tokenStore")
+      return { get: () => null, getState: () => ({ token: null, generation: 0 }) };
+    if (
+      [
+        "./effectivePolicyManager",
+        "./productPolicy",
+        "./devicePolicyNetwork",
+        "./workspacePolicyManager",
+        // The real service owns the SQLite handle opened by setupHandlers.
+        "./metaActivation",
+      ].includes(request)
+    )
+      return originalLoad.call(this, request, parent, isMain);
     if (request === "./connectionCheckCache" || request === "./paidKeyCheck") {
       return originalLoad.call(this, request, parent, isMain);
     }
@@ -91,17 +106,24 @@ Module._load = function loadWithMocks(request, parent, isMain) {
   return originalLoad.call(this, request, parent, isMain);
 };
 
+const target = {};
+
 test.before(() => {
   delete require.cache[handlersModulePath];
   const IPCHandlers = require(handlersModulePath);
   const Ctor = IPCHandlers.default || IPCHandlers;
   Ctor.prototype.setupHandlers.call(
-    new Proxy({}, { get: (value, property) => (property in value ? value[property] : anything()) })
+    withDevicePolicy(
+      new Proxy(target, {
+        get: (value, property) => (property in value ? value[property] : anything()),
+      })
+    )
   );
   assert.ok(handlers.get("test-provider-connection"));
 });
 
 test.after(() => {
+  disposeIpcServices(target);
   Module._load = originalLoad;
   fs.rmSync(userData, { recursive: true, force: true });
 });

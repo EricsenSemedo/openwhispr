@@ -6,6 +6,7 @@ const { audioFeatureFailure } = require("../../src/helpers/audioFeaturePolicy");
 const { i18nMain, changeLanguage } = require("../../src/helpers/i18nMain");
 const esTranslation = require("../../src/locales/es/translation.json");
 const { deferred } = require("../helpers/harness/deferred");
+const { registerUiTranslationBundles } = require("../lib/uiTranslationFixtures");
 const {
   createRendererServer,
   installBrowserGlobals,
@@ -47,6 +48,8 @@ async function setup(t, { language = "en" } = {}) {
   };
   const noop = () => () => {};
   const writes = [];
+  const sessions = [];
+  const stops = [];
   const api = {
     checkSystemAudioAccess: async () => ({
       granted: true,
@@ -54,13 +57,15 @@ async function setup(t, { language = "en" } = {}) {
       mode: "native",
       strategy: "native",
     }),
-    meetingTranscriptionStart: async () => ({
-      success: true,
-      systemAudioMode: "native",
-      systemAudioStrategy: "native",
-    }),
+    meetingTranscriptionStart: async ({ sessionId }) => {
+      sessions.push(sessionId);
+      return { success: true, systemAudioMode: "native", systemAudioStrategy: "native" };
+    },
     meetingTranscriptionSetSystemAudioAvailable: async () => ({ success: true }),
-    meetingTranscriptionStop: async () => ({ success: true }),
+    meetingTranscriptionStop: async (sessionId, reason) => {
+      stops.push([sessionId, reason]);
+      return { success: true };
+    },
     meetingTranscriptionSend() {},
     updateNote: async (id, patch) => {
       writes.push([id, patch]);
@@ -72,12 +77,11 @@ async function setup(t, { language = "en" } = {}) {
     onMeetingSpeakersMerged: noop,
     onMeetingSessionSpeakerConfigUpdated: noop,
     onMeetingTranscriptionError: capture("transcriptionError"),
-    onMeetingTranscriptionFatalError: noop,
+    onMeetingTranscriptionFatalError: capture("fatalError"),
     onMeetingSystemAudioSilent: noop,
-    onMeetingAutoEndRequested: noop,
+    onMeetingAutoEndRequested: capture("autoEnd"),
   };
   installBrowserGlobals(t, {
-    initialStorage: { uiLanguage: language },
     window: { electronAPI: api, setTimeout: (fn, ms) => setTimeout(fn, ms) },
   });
   installMicCaptureGlobals(t);
@@ -88,6 +92,9 @@ async function setup(t, { language = "en" } = {}) {
     cachePrefix: "openwhispr-meeting-mount-saver-test-",
     mockModules: { "/ui/useToast": TOAST_MOCK },
   });
+  const { default: i18n } = await vite.ssrLoadModule("/i18n.ts");
+  registerUiTranslationBundles(i18n, [language]);
+  await i18n.changeLanguage(language);
   const { default: Mount } = await vite.ssrLoadModule("/components/MeetingRecordingMount.tsx");
   const { toasts } = await vite.ssrLoadModule("/ui/useToast");
   store = await vite.ssrLoadModule("/stores/meetingRecordingStore.ts");
@@ -106,6 +113,8 @@ async function setup(t, { language = "en" } = {}) {
   const tick = (ms) => React.act(async () => t.mock.timers.tick(ms));
   const savedTranscripts = () => writes.filter(([, patch]) => typeof patch.transcript === "string");
   const streamError = (error) => React.act(async () => listeners.transcriptionError?.(error));
+  const fatalError = (error) => React.act(async () => listeners.fatalError?.(error));
+  const autoEnd = (sessionId) => React.act(async () => listeners.autoEnd?.({ sessionId }));
   return {
     start,
     say,
@@ -117,6 +126,10 @@ async function setup(t, { language = "en" } = {}) {
     toasts,
     store,
     streamError,
+    fatalError,
+    autoEnd,
+    sessions,
+    stops,
     vite,
     setPolicy,
   };
@@ -146,6 +159,18 @@ test("the 30-second save skips a note deleted mid-recording", async (t) => {
   await tick(30_000);
 
   assert.deepEqual(savedTranscripts(), [], "a deleted note is not written back");
+});
+
+test("a changed Sarvam key and incomplete meeting audio show distinct localized notices", async (t) => {
+  const { start, streamError, api, store, toasts } = await setup(t, { language: "es" });
+  await start();
+  await streamError("sarvamCredentialChanged");
+  assert.equal(toasts.at(-1)?.description, esTranslation.notes.meeting.stoppedSarvamKeyChanged);
+
+  await start();
+  api.meetingTranscriptionStop = async () => ({ success: true, partialTranscript: true });
+  await React.act(async () => store.stopRecording());
+  assert.equal(toasts.at(-1)?.description, esTranslation.notes.upload.partialWarning);
 });
 
 test("a main policy refusal appears in a Spanish meeting-start toast", async (t) => {
@@ -271,20 +296,22 @@ test("an org's meeting switch refuses a start with its own reason", async (t) =>
   assert.equal(toasts.at(-1)?.description, "Meeting recording is disabled by your organization.");
 });
 
-test("a policy this window can't resolve mid-meeting stops the recording and says so once", async (t) => {
-  const { start, store, toasts, setPolicy } = await setup(t);
-  await start();
-  const before = toasts.length;
+for (const [label, unresolved] of [
+  ["an error", { status: "error", policy: null }],
+  ["a reload", { status: "loading", policy: null }],
+]) {
+  test(`${label} in this window's policy leaves a running meeting recording`, async (t) => {
+    const { start, store, toasts, setPolicy } = await setup(t);
+    await start();
+    const before = toasts.length;
 
-  await setPolicy({ status: "error", policy: null });
-  await settle(store);
+    await setPolicy(unresolved);
+    await settle(store);
 
-  assert.equal(store.useMeetingRecordingStore.getState().isRecording, false);
-  assert.deepEqual(
-    toasts.slice(before).map((toast) => toast.description),
-    ["Recording stopped because your organization's settings couldn't be checked."]
-  );
-});
+    assert.equal(store.useMeetingRecordingStore.getState().isRecording, true);
+    assert.equal(toasts.length, before);
+  });
+}
 
 test("main's refusal and this window's policy stop explain the same recording once", async (t) => {
   const { start, store, streamError, toasts, setPolicy } = await setup(t);
@@ -303,7 +330,7 @@ test("main's refusal and this window's policy stop explain the same recording on
 });
 
 test("main ending a meeting it can no longer check reads as a stop, not a retry", async (t) => {
-  const { start, store, streamError, toasts } = await setup(t);
+  const { start, store, streamError, toasts, stops } = await setup(t);
   await start();
 
   await streamError("POLICY_UNRESOLVABLE");
@@ -313,6 +340,34 @@ test("main ending a meeting it can no longer check reads as a stop, not a retry"
     toasts.at(-1)?.description,
     "Recording stopped because your organization's settings couldn't be checked."
   );
+  await settle(store);
+  assert.deepEqual(
+    stops.map(([, reason]) => reason),
+    ["error"]
+  );
+});
+
+test("a connection loss that ends the recording tells main it ended in error", async (t) => {
+  const { start, store, fatalError, stops } = await setup(t);
+  await start();
+
+  await fatalError("connectionLost");
+  await settle(store);
+
+  assert.deepEqual(
+    stops.map(([, reason]) => reason),
+    ["error"]
+  );
+});
+
+test("main's auto-end request stops the recording it names as auto-end", async (t) => {
+  const { start, store, autoEnd, sessions, stops } = await setup(t);
+  await start();
+
+  await autoEnd(sessions[0]);
+  await settle(store);
+
+  assert.deepEqual(stops, [[sessions[0], "auto-end"]]);
 });
 
 test("a policy flip while the user's own Stop is finishing adds no policy toast", async (t) => {
@@ -336,7 +391,7 @@ test("a policy flip while the user's own Stop is finishing adds no policy toast"
 });
 
 test("a policy flip that cancels a start still in progress says why", async (t) => {
-  const { store, api, toasts, setPolicy } = await setup(t);
+  const { store, api, toasts, setPolicy, stops } = await setup(t);
   const reply = deferred();
   const startMain = api.meetingTranscriptionStart;
   api.meetingTranscriptionStart = async (...args) => {
@@ -357,14 +412,109 @@ test("a policy flip that cancels a start still in progress says why", async (t) 
     "the start is under way"
   );
 
-  await setPolicy({ status: "error", policy: null });
+  await setPolicy(managedPolicy({ meetingRecordingEnabled: false }));
   reply.resolve();
   await React.act(() => starting);
   await settle(store);
 
   assert.equal(store.useMeetingRecordingStore.getState().isRecording, false);
-  assert.equal(
-    toasts.at(-1)?.description,
-    "Recording stopped because your organization's settings couldn't be checked."
+  assert.equal(toasts.at(-1)?.description, "Meeting recording is disabled by your organization.");
+  assert.deepEqual(
+    stops.map(([, reason]) => reason),
+    ["policy"]
   );
 });
+
+// A start waiting on main's reply, so the policy can change while it is under way.
+const startHeldAtMain = async (t, store, api) => {
+  const reply = deferred();
+  const startMain = api.meetingTranscriptionStart;
+  api.meetingTranscriptionStart = async (...args) => {
+    await reply.promise;
+    return startMain(...args);
+  };
+  t.after(() => reply.resolve());
+  let starting;
+  await React.act(async () => {
+    starting = store.startRecording(START_ARGS);
+    for (let i = 0; i < 20 && !store.useMeetingRecordingStore.getState().isRecording; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  });
+  return () => {
+    reply.resolve();
+    return React.act(() => starting);
+  };
+};
+
+for (const [label, unresolved] of [
+  ["an error", { status: "error", policy: null }],
+  ["a reload", { status: "loading", policy: null }],
+]) {
+  test(`${label} in this window's policy during a start leaves that start running`, async (t) => {
+    const { store, api, setPolicy } = await setup(t);
+    let mainStops = 0;
+    const stopMain = api.meetingTranscriptionStop;
+    api.meetingTranscriptionStop = async (...args) => {
+      mainStops++;
+      return stopMain(...args);
+    };
+    const finishStart = await startHeldAtMain(t, store, api);
+
+    await setPolicy(unresolved);
+    await finishStart();
+
+    assert.equal(mainStops, 0);
+    assert.ok(store.getActiveRecordingSessionId(), "the session is still live");
+
+    let stop;
+    await React.act(async () => {
+      stop = await store.stopRecording();
+    });
+    assert.equal(stop.stopped, true, "the user's Stop ends it");
+    assert.equal(store.useMeetingRecordingStore.getState().isRecording, false);
+  });
+}
+
+test("a model refused during a start ends it with main's reason", async (t) => {
+  const { store, api, toasts, setPolicy } = await setup(t);
+  api.meetingTranscriptionStart = async () => ({
+    success: false,
+    error: "raw server text",
+    code: "POLICY_MODEL_BLOCKED",
+  });
+  const finishStart = await startHeldAtMain(t, store, api);
+
+  const allowed = managedPolicy({ meetingRecordingEnabled: true });
+  await setPolicy({
+    ...allowed,
+    policy: {
+      ...allowed.policy,
+      transcription: { ...MANAGED_SCOPE, allowedModes: ["local"], allowedLocalModels: [] },
+    },
+  });
+  await finishStart();
+  await settle(store);
+
+  assert.equal(store.useMeetingRecordingStore.getState().isRecording, false);
+  assert.equal(toasts.at(-1)?.description, "Choose a local model your organization has approved.");
+});
+
+for (const [code, message] of [
+  ["POLICY_MODEL_BLOCKED", "Choose a local model your organization has approved."],
+  ["POLICY_LOCAL_MODE_BLOCKED", "Your organization has disabled local processing."],
+  ["POLICY_APP_VERSION_BLOCKED", "Update OpenWhispr to use your organization’s approved models."],
+]) {
+  test(`${code} stops meeting capture and explains the local policy refusal`, async (t) => {
+    const { start, store, streamError, toasts } = await setup(t);
+    await start();
+    await streamError(code);
+    assert.equal(store.useMeetingRecordingStore.getState().isRecording, false);
+    assert.equal(toasts.at(-1)?.description, message);
+    // Another model fixes the first two; an update fixes the third.
+    assert.equal(
+      toasts.at(-1)?.actions?.some((action) => action.icon === "settings") ?? false,
+      code !== "POLICY_APP_VERSION_BLOCKED"
+    );
+  });
+}
