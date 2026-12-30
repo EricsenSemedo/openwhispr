@@ -81,6 +81,7 @@ const SHUT_DOWN = [
   "linuxPortalAudioManager",
   "windowsLoopbackAudioManager",
   "meetingAecManager",
+  "localAsrRuntime",
   "textEditMonitor",
   "managedDevicePolicy",
   "meetingAuditLog",

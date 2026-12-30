@@ -46,7 +46,7 @@ function createDb(t) {
   }
 }
 
-test("snippets diff trims, dedupes, updates, and preserves synced no-ops", (t) => {
+test("snippets diff trims triggers, dedupes, updates, and preserves synced no-ops", (t) => {
   const db = createDb(t);
   if (!db) return;
   db.setSnippets([
@@ -54,12 +54,13 @@ test("snippets diff trims, dedupes, updates, and preserves synced no-ops", (t) =
     { trigger: "SIGNOFF", replacement: "Ignored duplicate" },
   ]);
 
-  assert.deepEqual(db.getSnippets(), [{ trigger: "signoff", replacement: "Regards" }]);
+  // This fork keeps the saved text exactly as typed, spaces included.
+  assert.deepEqual(db.getSnippets(), [{ trigger: "signoff", replacement: "  Regards  " }]);
   const [created] = db.getPendingSnippets();
   assert.ok(created.client_snippet_id);
 
   db.markSnippetSynced(created.id, "cloud-1", "2026-07-01T10:00:00.000Z");
-  db.setSnippets([{ trigger: "signoff", replacement: "Regards" }]);
+  db.setSnippets([{ trigger: "signoff", replacement: "  Regards  " }]);
   assert.equal(db.getPendingSnippets().length, 0);
 
   db.setSnippets([{ trigger: "signoff", replacement: "Best regards" }]);
