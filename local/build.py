@@ -40,6 +40,9 @@ RELEASE_ENV = {
 BLOCK = 4 * 1024 * 1024
 DEFAULT_EXCLUDED_EXTS = ("iml hprof orig pyc pyo rbc swp csproj sln suo xproj cc d.ts "
                          "mk a o obj forge-meta pdb").split()
+# The release job pins the published model catalog (npm run model-registry:pin-release)
+# after checkout, so the tag holds an unpinned placeholder. Keep the official pair.
+PINNED_AT_RELEASE = {"src/models/registryMetadata.json", "src/models/registryBundle.json"}
 
 
 # --- asar -----------------------------------------------------------------
@@ -208,7 +211,7 @@ def main():
         if "unpacked" in node:
             entries.append((p, node))
             continue
-        if p != "package.json" and not p.startswith("node_modules/"):
+        if p != "package.json" and p not in PINNED_AT_RELEASE and not p.startswith("node_modules/"):
             src = os.path.join(tree, *p.split("/"))
             if os.path.isfile(src):
                 with open(src, "rb") as f:
