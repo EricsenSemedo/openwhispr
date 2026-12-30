@@ -44,6 +44,16 @@ jest.mock('@/store/useConfigStore', () => ({
 const noopStore = { getState: () => ({ reset: jest.fn(), load: jest.fn(), set: jest.fn() }) };
 jest.mock('@/store/useDictionaryStore', () => ({ useDictionaryStore: noopStore }));
 jest.mock('@/store/useSnippetsStore', () => ({ useSnippetsStore: noopStore }));
+const mockResetTranscriptsForAccountSwitch = jest.fn(async () => undefined);
+const mockDropTranscriptCloudIdsForAccountLink = jest.fn(async () => undefined);
+jest.mock('@/store/useTranscriptStore', () => ({
+  useTranscriptStore: {
+    getState: () => ({
+      resetForAccountSwitch: mockResetTranscriptsForAccountSwitch,
+      dropCloudIdsForAccountLink: mockDropTranscriptCloudIdsForAccountLink,
+    }),
+  },
+}));
 jest.mock('@/store/useNotesStore', () => ({
   useNotesStore: {
     setState: jest.fn(),
@@ -76,7 +86,11 @@ jest.mock('@/data', () => ({
     clearSyncState: jest.fn(),
     wipeAllSyncableData: jest.fn(),
     dropRemoteIdsForAccountLink: jest.fn(),
+    clearNotePushRetryTimes: jest.fn(),
   },
+}));
+jest.mock('expo-network', () => ({
+  addNetworkStateListener: jest.fn(() => ({ remove: jest.fn() })),
 }));
 jest.mock('@/data/remote/usageApi', () => ({ fetchUsage: jest.fn() }));
 const mockClearChatHistory = jest.fn();
@@ -99,10 +113,16 @@ jest.mock('../pullDictionary', () => ({ pullDictionary: jest.fn() }));
 jest.mock('../pushDictionary', () => ({ pushDictionary: jest.fn() }));
 jest.mock('../pullSnippets', () => ({ pullSnippets: jest.fn() }));
 jest.mock('../pushSnippets', () => ({ pushSnippets: jest.fn() }));
+jest.mock('../pullTranscriptions', () => ({ pullTranscriptions: jest.fn() }));
+jest.mock('../pushTranscriptions', () => ({ pushTranscriptions: jest.fn() }));
+jest.mock('../transcriptionDeleteQueue', () => ({
+  clearPendingTranscriptionDeletes: jest.fn(),
+}));
 jest.mock('../initialBackfill', () => ({ runInitialBackfillIfNeeded: jest.fn() }));
 jest.mock('../pullSharedDictionary', () => ({ pullSharedDictionary: jest.fn() }));
 
 import { initSyncTriggers, requestSync, teardownSyncTriggers } from '../syncEngine';
+import { isAccountLink } from '../syncIdentity';
 import { notesRepository } from '@/data';
 import { fetchUsage } from '@/data/remote/usageApi';
 import { runInitialBackfillIfNeeded } from '../initialBackfill';
@@ -202,6 +222,8 @@ describe('syncEngine identity transitions', () => {
     expect(state['sync.user_id']).toBe('real-user');
     // The link is consumed: a later switch away from this account must wipe.
     expect(state['sync.anonymous_user_id']).toBeUndefined();
+    // Still known for the rest of the run, so a meeting started anonymously stays its owner's.
+    expect(isAccountLink('anon-user', 'real-user')).toBe(true);
   });
 
   it('still wipes when switching between two real accounts', async () => {
@@ -215,6 +237,7 @@ describe('syncEngine identity transitions', () => {
     // The previous account's chats quote its notes, so they go too.
     expect(mockClearChatHistory).toHaveBeenCalledTimes(1);
     expect(mockRepo.dropRemoteIdsForAccountLink).not.toHaveBeenCalled();
+    expect(isAccountLink('first-user', 'second-user')).toBe(false);
   });
 
   it('fills the shared store from the stored row before any network call', async () => {
@@ -411,10 +434,11 @@ describe('syncEngine auth triggers', () => {
     expect(mockBackfill).toHaveBeenCalledWith('real-user', expect.any(Function));
   });
 
-  it('clears the link token when a real account signs out so the next account wipes', async () => {
+  it('clears the link token and transcriptions pull cursor when a real account signs out', async () => {
     const state = seedSyncState({
       'sync.user_id': 'real-user',
       'sync.anonymous_user_id': 'anon-user',
+      'transcriptions.last_sync_at': '2026-12-18T09:00:00.000Z',
     });
 
     emitAuthChange({
@@ -426,6 +450,7 @@ describe('syncEngine auth triggers', () => {
     emitAuthChange({ user: null, isGuest: false, sessionCookie: null });
 
     expect(state['sync.anonymous_user_id']).toBeUndefined();
+    expect(state['transcriptions.last_sync_at']).toBeUndefined();
   });
 
   it('sign-out resets the shared store', async () => {

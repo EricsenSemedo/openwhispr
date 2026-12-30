@@ -77,6 +77,7 @@ function runSystemTar(
     let stderr = "";
     let settled = false;
     let timedOut = false;
+    let abortedError = null;
     let killGraceTimer = null;
 
     const finish = (callback, value) => {
@@ -91,7 +92,7 @@ function runSystemTar(
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      killProcess(tarProcess, "SIGKILL");
+      killProcess(tarProcess, "SIGKILL", platform);
 
       // Normally close follows kill immediately. Do not let a broken process
       // implementation turn the safety timeout into another indefinite wait.
@@ -103,7 +104,9 @@ function runSystemTar(
     });
 
     tarProcess.on("close", (code) => {
-      if (timedOut) {
+      if (abortedError) {
+        finish(reject, abortedError);
+      } else if (timedOut) {
         finish(reject, timeoutError());
       } else if (code === 0) {
         finish(resolve);
@@ -113,6 +116,12 @@ function runSystemTar(
     });
 
     tarProcess.on("error", (err) => {
+      if (err?.name === "AbortError" || signal?.aborted) {
+        // Wait for tar to actually exit so caller staging cleanup doesn't race with it.
+        abortedError = new Error(`Failed to start tar process: ${err.message}`);
+        killGraceTimer = setTimeout(() => finish(reject, abortedError), killGraceMs);
+        return;
+      }
       finish(reject, new Error(`Failed to start tar process: ${err.message}`));
     });
   });

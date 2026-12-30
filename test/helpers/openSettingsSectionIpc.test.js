@@ -92,6 +92,8 @@ test("open-settings-section opens agent and provider error destinations only", a
   const open = handlers.get("open-settings-section");
   for (const section of [
     "llms",
+    "dictationCleanup",
+    "transforms",
     "speechToText",
     "noteFormatting",
     "privacyData",
@@ -114,6 +116,14 @@ test("Upgrade's Plan & Billing is a section the renderer may ask for", async () 
 
   assert.deepEqual(await open({}, "plansBilling"), { success: true });
   assert.deepEqual(opened, ["plansBilling"]);
+});
+
+test("the dictation pill's Upgrade asks for the limit dialog the same way", async () => {
+  const open = handlers.get("open-settings-section");
+  opened.length = 0;
+
+  assert.deepEqual(await open({}, "upgradePrompt"), { success: true });
+  assert.deepEqual(opened, ["upgradePrompt"]);
 });
 
 test("the provider targets still open, and nothing else does", async () => {

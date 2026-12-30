@@ -397,3 +397,372 @@ test("local whisper discards an echo of the personal words with shared words pre
   assert.equal(calls[1].initialPrompt, undefined);
   assert.equal(result.rawText, "real speech here");
 });
+
+test("cloud->local Whisper fallback sends tiered dictionary prompt and retries prompt/VAD-free on echo", async (t) => {
+  const { window, setSettings, createManager } = await setUp(
+    t,
+    "openwhispr-dictionary-local-fallback-"
+  );
+  setSettings(
+    dictionarySettings({
+      useLocalWhisper: false,
+      allowLocalFallback: true,
+      fallbackWhisperModel: "base",
+      personal: ["OpenWhispr", "Parakeet"],
+      space: ["SpaceTerm"],
+    })
+  );
+  const calls = [];
+  window.electronAPI.transcribeLocalWhisper = async (_buf, options) => {
+    calls.push(options);
+    return {
+      success: true,
+      text: calls.length === 1 ? "OpenWhispr, Parakeet." : "recovered fallback speech",
+    };
+  };
+  const manager = createManager({
+    getEffectiveSttLanguage: () => "auto",
+    getAPIKey: async () => {
+      throw new Error("cloud transcription unavailable");
+    },
+  });
+
+  const result = await manager.processWithOpenAIAPI(audioBlob(), {});
+  assert.equal(result.success, true);
+  assert.equal(result.source, "local-fallback");
+  assert.equal(result.text, "recovered fallback speech");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].initialPrompt, "SpaceTerm, OpenWhispr, Parakeet");
+  assert.equal(calls[1].initialPrompt, undefined);
+  assert.equal(calls[1].skipVad, true);
+
+  // Unrecoverable echo on fallback surfaces DICTIONARY_ECHO instead of wrapping cloud error.
+  window.electronAPI.transcribeLocalWhisper = async () => ({
+    success: true,
+    text: "OpenWhispr, Parakeet.",
+  });
+  await assert.rejects(manager.processWithOpenAIAPI(audioBlob(), {}), {
+    code: "DICTIONARY_ECHO",
+  });
+
+  // Prompt-free retry output is not stripped against pass 1's prompt.
+  const retryStripCalls = [];
+  window.electronAPI.transcribeLocalWhisper = async (_buf, options) => {
+    retryStripCalls.push(options);
+    return {
+      success: true,
+      text:
+        retryStripCalls.length === 1
+          ? "SpaceTerm, OpenWhispr, Parakeet"
+          : "Compare the two builds. SpaceTerm, OpenWhispr.",
+    };
+  };
+  const retriedResult = await manager.processWithOpenAIAPI(audioBlob(), {});
+  assert.equal(retriedResult.text, "Compare the two builds. SpaceTerm, OpenWhispr.");
+
+  // Single-term personal dictionary preserves real spoken word on fallback instead
+  // of discarding it as DICTIONARY_ECHO or losing spelling on split retry.
+  setSettings(
+    dictionarySettings({
+      useLocalWhisper: false,
+      allowLocalFallback: true,
+      fallbackWhisperModel: "base",
+      personal: ["OpenWhispr"],
+      space: ["SpaceTerm"],
+    })
+  );
+  let singleCalls = 0;
+  window.electronAPI.transcribeLocalWhisper = async () => {
+    singleCalls += 1;
+    return { success: true, text: singleCalls === 1 ? "OpenWhispr" : "Open Whisper" };
+  };
+  assert.equal((await manager.processWithOpenAIAPI(audioBlob(), {})).text, "OpenWhispr");
+
+  // Non-silence retry failure surfaces the cloud failure rather than DICTIONARY_ECHO.
+  let errorCalls = 0;
+  window.electronAPI.transcribeLocalWhisper = async () => {
+    errorCalls += 1;
+    return errorCalls === 1
+      ? { success: true, text: "OpenWhispr" }
+      : { success: false, error: "invalid_response" };
+  };
+  await assert.rejects(manager.processWithOpenAIAPI(audioBlob(), {}), (err) => {
+    assert.notEqual(err.code, "DICTIONARY_ECHO");
+    assert.match(err.message, /cloud transcription unavailable/);
+    return true;
+  });
+});
+
+test("self-hosted Parakeet omits the prompt across variants and Whisper still gets it", async (t) => {
+  const { setSettings, createManager } = await setUp(t, "openwhispr-self-hosted-parakeet-");
+  const baseUrl = "https://stt.example.com/v1";
+  const realManager = () =>
+    createManager({
+      getEffectiveSttLanguage: () => "auto",
+      getAPIKey: async () => "",
+      getKeyterms: () => [],
+      shouldStreamTranscription: () => false,
+      processTranscription: async (text) => text,
+      isReasoningAvailable: async () => false,
+    });
+
+  for (const [label, settings, expectedPrompt] of [
+    [
+      "self-hosted nvidia/parakeet-tdt-0.6b-v3",
+      {
+        transcriptionMode: "self-hosted",
+        cloudTranscriptionProvider: "openai",
+        remoteTranscriptionUrl: baseUrl,
+        remoteTranscriptionModel: "nvidia/parakeet-tdt-0.6b-v3",
+      },
+      null,
+    ],
+    [
+      "self-hosted parakeet-tdt-0.6b-v3",
+      {
+        transcriptionMode: "self-hosted",
+        cloudTranscriptionProvider: "openai",
+        remoteTranscriptionUrl: baseUrl,
+        remoteTranscriptionModel: "parakeet-tdt-0.6b-v3",
+      },
+      null,
+    ],
+    [
+      "custom provider nvidia/parakeet-tdt_ctc-1.1b",
+      {
+        transcriptionMode: "providers",
+        cloudTranscriptionProvider: "custom",
+        cloudTranscriptionBaseUrl: baseUrl,
+        cloudTranscriptionModel: "nvidia/parakeet-tdt_ctc-1.1b",
+      },
+      null,
+    ],
+    [
+      "self-hosted sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+      {
+        transcriptionMode: "self-hosted",
+        cloudTranscriptionProvider: "custom",
+        remoteTranscriptionUrl: baseUrl,
+        remoteTranscriptionModel: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+      },
+      null,
+    ],
+    [
+      "self-hosted whisper-1",
+      {
+        transcriptionMode: "self-hosted",
+        cloudTranscriptionProvider: "openai",
+        remoteTranscriptionUrl: baseUrl,
+        remoteTranscriptionModel: "whisper-1",
+      },
+      "Piha",
+    ],
+  ]) {
+    await t.test(label, async (st) => {
+      setSettings(dictionarySettings({ personal: ["Piha"], ...settings }));
+      const requests = captureRequests(st);
+
+      const result = await realManager().processWithOpenAIAPI(audioBlob());
+
+      assert.equal(result.success, true);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].prompt, expectedPrompt);
+      assert.deepEqual(requests[0].keywords, []);
+    });
+  }
+
+  await t.test(
+    "dictionary-only utterance survives when Parakeet never got the prompt",
+    async (st) => {
+      setSettings(
+        dictionarySettings({
+          personal: ["OpenWhispr"],
+          transcriptionMode: "self-hosted",
+          remoteTranscriptionUrl: baseUrl,
+          remoteTranscriptionModel: "nvidia/parakeet-tdt-0.6b-v3",
+        })
+      );
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        text: async () => JSON.stringify({ text: "OpenWhispr." }),
+      });
+      st.after(() => {
+        globalThis.fetch = originalFetch;
+      });
+
+      const result = await realManager().processWithOpenAIAPI(audioBlob());
+      assert.equal(result.success, true);
+      assert.equal(result.rawText, "OpenWhispr.");
+    }
+  );
+
+  await t.test(
+    "aliased self-hosted model retries once without prompt on 400 rejection and caches it",
+    async (st) => {
+      setSettings(
+        dictionarySettings({
+          personal: ["OpenWhispr"],
+          transcriptionMode: "self-hosted",
+          remoteTranscriptionUrl: baseUrl,
+          remoteTranscriptionModel: "local-stt",
+        })
+      );
+      const seenPrompts = [];
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = async (_endpoint, init) => {
+        const prompt = init.body.get("prompt");
+        seenPrompts.push(prompt);
+        if (prompt) {
+          return {
+            ok: false,
+            status: 400,
+            statusText: "Bad Request",
+            headers: { get: () => "application/json" },
+            text: async () =>
+              JSON.stringify({
+                error: { message: "Parakeet TDT does not take a text prompt or hotwords." },
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          text: async () => JSON.stringify({ text: "OpenWhispr." }),
+        };
+      };
+      st.after(() => {
+        globalThis.fetch = originalFetch;
+      });
+
+      const manager = realManager();
+      const first = await manager.processWithOpenAIAPI(audioBlob());
+      assert.equal(first.success, true);
+      assert.equal(first.rawText, "OpenWhispr.");
+      assert.deepEqual(seenPrompts, ["OpenWhispr", null]);
+
+      // Subsequent dictation on the same endpoint/model skips prompt upfront.
+      const second = await manager.processWithOpenAIAPI(audioBlob());
+      assert.equal(second.success, true);
+      assert.deepEqual(seenPrompts, ["OpenWhispr", null, null]);
+    }
+  );
+
+  await t.test("unrelated 400 on self-hosted endpoint does not retry", async (st) => {
+    setSettings(
+      dictionarySettings({
+        personal: ["OpenWhispr"],
+        transcriptionMode: "self-hosted",
+        remoteTranscriptionUrl: baseUrl,
+        remoteTranscriptionModel: "local-stt",
+      })
+    );
+    let calls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        headers: { get: () => "application/json" },
+        text: async () => JSON.stringify({ error: { message: "Invalid audio file" } }),
+      };
+    };
+    st.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    await assert.rejects(realManager().processWithOpenAIAPI(audioBlob()));
+    assert.equal(calls, 1);
+  });
+
+  // Answers each request from `reply(prompt, requestNumber)` and records the prompts sent.
+  const answerRequests = (st, reply) => {
+    const prompts = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_endpoint, init) => {
+      const prompt = init.body.get("prompt");
+      prompts.push(prompt);
+      const { status, body } = reply(prompt, prompts.length);
+      return {
+        ok: status === 200,
+        status,
+        statusText: "",
+        headers: { get: () => "application/json" },
+        text: async () => JSON.stringify(body),
+      };
+    };
+    st.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+    return prompts;
+  };
+  const transcript = { status: 200, body: { text: "hello there" } };
+  const promptRejection = {
+    status: 400,
+    body: { error: { message: "Parakeet TDT does not take a text prompt or hotwords." } },
+  };
+  const aliasSettings = (rest) =>
+    dictionarySettings({
+      personal: ["OpenWhispr"],
+      transcriptionMode: "self-hosted",
+      remoteTranscriptionUrl: baseUrl,
+      remoteTranscriptionModel: "local-stt",
+      ...rest,
+    });
+
+  await t.test("a retry that also fails keeps the prompt for the next dictation", async (st) => {
+    setSettings(aliasSettings());
+    const prompts = answerRequests(st, (_prompt, request) => {
+      if (request === 1) return promptRejection;
+      if (request === 2) return { status: 503, body: { error: { message: "overloaded" } } };
+      return transcript;
+    });
+
+    const manager = realManager();
+    await assert.rejects(manager.processWithOpenAIAPI(audioBlob()), { status: 503 });
+    const next = await manager.processWithOpenAIAPI(audioBlob());
+
+    assert.equal(next.success, true);
+    assert.deepEqual(prompts, ["OpenWhispr", null, "OpenWhispr"]);
+  });
+
+  await t.test(
+    "one server's rejection leaves other servers and models their prompt",
+    async (st) => {
+      const prompts = answerRequests(st, (prompt, request) =>
+        request === 1 && prompt ? promptRejection : transcript
+      );
+
+      const manager = realManager();
+      for (const rest of [
+        {},
+        { remoteTranscriptionModel: "other-stt" },
+        { remoteTranscriptionUrl: "https://other.example.com/v1" },
+      ]) {
+        setSettings(aliasSettings(rest));
+        await manager.processWithOpenAIAPI(audioBlob());
+      }
+
+      assert.deepEqual(prompts, ["OpenWhispr", null, "OpenWhispr", "OpenWhispr"]);
+    }
+  );
+
+  await t.test("a cloud provider's prompt rejection is not retried", async (st) => {
+    setSettings(
+      dictionarySettings({
+        personal: ["OpenWhispr"],
+        transcriptionMode: "providers",
+        cloudTranscriptionModel: "whisper-1",
+      })
+    );
+    const prompts = answerRequests(st, () => promptRejection);
+
+    await assert.rejects(realManager().processWithOpenAIAPI(audioBlob()));
+    assert.deepEqual(prompts, ["OpenWhispr"]);
+  });
+});

@@ -8,6 +8,8 @@ import {
   transcriptionErrorKey,
   uploadRestrictionKey,
 } from "../components/notes/shared";
+import { subscribeAccountLeft } from "../lib/authRequestContext";
+import type { NoteWriteGuard } from "../types/electron";
 import { saveUploadNote, uploadTitleFallback } from "../services/uploadNotes";
 import { getSettings } from "./settingsStore";
 import {
@@ -18,6 +20,7 @@ import {
 } from "./policyRules";
 import { usePolicyStore } from "./policyStore";
 import { isManagedTranscriptionActive } from "../services/managedTranscription";
+import { captureInferenceOwner } from "./enterpriseIdentityStore";
 import { describeProviderError } from "../utils/describeProviderError";
 
 export type QueueItemStatus = "queued" | "downloading" | "transcribing" | "done" | "error";
@@ -38,8 +41,8 @@ export interface QueueItem {
   diarizationWarning?: boolean;
   noteId?: number;
   tempPath?: string;
-  // Stopped by org policy, showing why in `error`; the next run retries it.
-  stoppedByPolicy?: boolean;
+  // The current run stopped here. An explicit retry starts with fresh policy and credentials.
+  retryOnNextRun?: boolean;
 }
 
 export interface TranscribeOptions {
@@ -49,6 +52,7 @@ export interface TranscribeOptions {
   // mode-aware size limit, null when acceptable.
   validateSize?: (sizeBytes: number) => string | null;
   generateTitle?: (text: string) => Promise<string | null>;
+  sameTitleOwner?: () => boolean;
 }
 
 interface BatchQueueStoreState {
@@ -145,25 +149,35 @@ export function processBatchQueue(
   diarization: DiarizationSettings
 ): void {
   if (useBatchQueueStore.getState().isProcessing) return;
-  if (
-    !isAudioFeatureAllowed(usePolicyStore.getState(), "upload") ||
-    (!isManagedTranscriptionActive() &&
-      !isTranscriptionContextAllowed(usePolicyStore.getState(), getSettings(), "upload"))
-  )
+  const policy = usePolicyStore.getState();
+  if (!isAudioFeatureAllowed(policy, "upload")) return;
+  const personalSettings = isManagedTranscriptionActive() ? null : getSettings();
+  if (personalSettings && !isTranscriptionContextAllowed(policy, personalSettings, "upload"))
     return;
   const run = ++runId;
+  // Fence AI title generation for the whole batch to the workspace/route active
+  // when the user started the batch, so queued files never adopt another workspace.
+  const sameTitleOwner = transcribeOpts.sameTitleOwner ?? captureInferenceOwner("noteFormatting");
   useBatchQueueStore.setState((s) => ({
     isProcessing: true,
     queue: s.queue.map((item) =>
-      item.stoppedByPolicy
-        ? { ...item, status: "queued", progress: 0, error: undefined, stoppedByPolicy: undefined }
+      item.retryOnNextRun
+        ? { ...item, status: "queued", progress: 0, error: undefined, retryOnNextRun: undefined }
         : item
     ),
   }));
 
-  const snapshotApiKey = transcribeOpts.transcription.getApiKey();
+  const config = transcribeOpts.transcription;
+  const usesSarvamKey =
+    config.cloudTranscriptionProvider === "sarvam" &&
+    !config.useLocalWhisper &&
+    !config.isOpenWhisprCloud &&
+    config.transcriptionMode !== "self-hosted";
+  const snapshotApiKey = usesSarvamKey ? "" : config.getApiKey();
   const transcription: FileTranscriptionConfig = {
-    ...transcribeOpts.transcription,
+    ...config,
+    sarvamKeyGeneration: usesSarvamKey ? null : undefined,
+    sarvamMode: config.sarvamMode ?? personalSettings?.uploadSarvamMode,
     getApiKey: () => snapshotApiKey,
   };
 
@@ -173,16 +187,18 @@ export function processBatchQueue(
     updateQueue((prev) => prev.map((item) => (item.id === id ? { ...item, ...updates } : item)));
   };
 
-  // A policy refusal would meet every later item too, so it ends the run and
-  // leaves the rest queued for when policy allows uploads again.
-  let refusedByPolicy = false;
-  const failItem = (id: string, error: string, failure: unknown) => {
-    const byPolicy = isUploadPolicyRefusal(failure);
-    if (byPolicy) refusedByPolicy = true;
-    updateItem(id, { status: "error", error, ...(byPolicy ? { stoppedByPolicy: true } : {}) });
+  // Queue-wide failures leave later files pending until the user starts a fresh run.
+  let retryRequired = false;
+  const failItem = (id: string, error: string, failure: unknown, runWide = false) => {
+    const retryOnNextRun =
+      runWide ||
+      isUploadPolicyRefusal(failure) ||
+      (failure as { code?: string } | null)?.code === "PROVIDER_CREDENTIAL_CHANGED";
+    if (retryOnNextRun) retryRequired = true;
+    updateItem(id, { status: "error", error, ...(retryOnNextRun ? { retryOnNextRun } : {}) });
   };
 
-  const processItem = async (item: QueueItem) => {
+  const processItem = async (item: QueueItem, writeGuard?: NoteWriteGuard) => {
     let filePath = item.path;
     let tempPath: string | undefined;
     let noteName = item.name;
@@ -241,7 +257,8 @@ export function processBatchQueue(
       const requestId = crypto.randomUUID();
       activeUploadRequestId = requestId;
       let cleanupTranscriptionProgress: (() => void) | undefined;
-      if (isManagedTranscriptionActive()) {
+      // Managed, local Sherpa, and Sarvam uploads report each piece as it finishes.
+      if (isManagedTranscriptionActive() || usesSarvamKey || transcription.useLocalWhisper) {
         cleanupTranscriptionProgress = window.electronAPI.onUploadTranscriptionProgress?.(
           ({ chunksCompleted, chunksTotal }) => {
             if (chunksTotal > 0)
@@ -255,7 +272,7 @@ export function processBatchQueue(
         transcription,
         diarization,
         durationSeconds,
-        { requestId, timestamps: true }
+        { requestId, timestamps: true, isCancelled: () => run !== runId }
       ).finally(() => {
         cleanupTranscriptionProgress?.();
         if (activeUploadProgressCleanup === cleanupTranscriptionProgress)
@@ -285,13 +302,12 @@ export function processBatchQueue(
       const finalText = transcriptionResult.text;
 
       // URL notes keep the video title; file notes get the same generated
-      // titles as the single-file flow.
+      // titles as the single-file flow unless the managed note-formatting route changed.
       let noteTitle = noteName;
       if (item.source === "file") {
-        noteTitle =
-          (await transcribeOpts.generateTitle?.(finalText)) ||
-          uploadTitleFallback(finalText, noteName);
+        const aiTitle = sameTitleOwner() ? await transcribeOpts.generateTitle?.(finalText) : null;
         if (run !== runId) return;
+        noteTitle = aiTitle || uploadTitleFallback(finalText, noteName);
       }
 
       const noteRes = await saveUploadNote({
@@ -302,8 +318,10 @@ export function processBatchQueue(
         diarization,
         durationSeconds: transcriptionResult.durationSeconds,
         segments: transcriptionResult.segments,
+        writeGuard,
       });
 
+      if (run !== runId) return;
       if (noteRes.success && noteRes.note) {
         updateItem(item.id, {
           status: "done",
@@ -312,6 +330,9 @@ export function processBatchQueue(
           diarizationWarning: !!transcriptionResult.diarizationWarning,
           noteId: noteRes.note.id,
         });
+      } else if (noteRes.code === "AUTH_CONTEXT_CHANGED" || noteRes.error === "Account changed") {
+        abortRun();
+        clearBatchQueue();
       } else {
         updateItem(item.id, { status: "error", error: "batchSaveFailed" });
       }
@@ -333,20 +354,41 @@ export function processBatchQueue(
   };
 
   (async () => {
-    const processed = new Set<string>();
-    let next: QueueItem | undefined;
-    while (
-      run === runId &&
-      !refusedByPolicy &&
-      (next = useBatchQueueStore
-        .getState()
-        .queue.find((i) => i.status === "queued" && !processed.has(i.id)))
-    ) {
-      processed.add(next.id);
-      await processItem(next);
-    }
-    if (run === runId) {
-      useBatchQueueStore.setState({ isProcessing: false });
+    try {
+      if (usesSarvamKey && personalSettings) {
+        // Pin the entire run before downloading the first file. Main owns the secret.
+        try {
+          transcription.sarvamKeyGeneration = await window.electronAPI.getSarvamKeyGeneration();
+        } catch (error) {
+          const first = useBatchQueueStore
+            .getState()
+            .queue.find((item) => item.status === "queued");
+          if (first)
+            failItem(first.id, describeProviderError(error, i18n.t).description, error, true);
+        }
+      }
+      let writeGuard: NoteWriteGuard | undefined;
+      try {
+        writeGuard = await window.electronAPI.getNoteWriteGuard?.();
+      } catch {
+        // Proceed without writeGuard if IPC lookup fails transiently.
+      }
+      const processed = new Set<string>();
+      let next: QueueItem | undefined;
+      while (
+        run === runId &&
+        !retryRequired &&
+        (next = useBatchQueueStore
+          .getState()
+          .queue.find((i) => i.status === "queued" && !processed.has(i.id)))
+      ) {
+        processed.add(next.id);
+        await processItem(next, writeGuard);
+      }
+    } finally {
+      if (run === runId) {
+        useBatchQueueStore.setState({ isProcessing: false });
+      }
     }
   })();
 }
@@ -370,10 +412,17 @@ usePolicyStore.subscribe((policy) => {
     isProcessing: false,
     queue: s.queue.map((item) =>
       item.status === "downloading" || item.status === "transcribing"
-        ? { ...item, status: "error" as const, error, stoppedByPolicy: true }
+        ? { ...item, status: "error" as const, error, retryOnNextRun: true }
         : item
     ),
   }));
+});
+
+// The next account must not see these files, nor send the rest as its own.
+subscribeAccountLeft(() => {
+  if (useBatchQueueStore.getState().queue.length === 0) return;
+  abortRun();
+  clearBatchQueue();
 });
 
 // Same composed shape the queue UI consumed when this lived in a hook.
@@ -387,8 +436,8 @@ export function useBatchQueue() {
     completedCount: queue.filter((i) => i.status === "done").length,
     failedCount: queue.filter((i) => i.status === "error").length,
     totalCount: queue.length,
-    // Queued items, or ones a policy stopped, that Transcribe would run.
-    hasPending: queue.some((i) => i.status === "queued" || i.stoppedByPolicy),
+    // Include the item that stopped the previous run.
+    hasPending: queue.some((i) => i.status === "queued" || i.retryOnNextRun),
     addFiles,
     addUrls,
     removeItem: removeQueueItem,

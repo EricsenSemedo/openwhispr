@@ -7,6 +7,8 @@ const { execFile } = require("child_process");
 const { pipeline } = require("stream");
 const debugLogger = require("./debugLogger");
 const { runSystemTar } = require("./systemTar");
+const { TIMEOUTS } = require("../utils/process");
+const { windowsPowerShellEnv } = require("./windowsPowerShell");
 
 const USER_AGENT = "OpenWhispr/1.0";
 // Only the main-process model/resource download helpers use this partition.
@@ -278,9 +280,32 @@ async function verifyFileSha256(filePath, expectedSha256, signal) {
   if (!expectedSha256) return;
   if (!/^[a-f0-9]{64}$/.test(expectedSha256)) throw new Error("Invalid expected SHA-256");
   const hash = createHash("sha256");
-  for await (const chunk of fs.createReadStream(filePath)) {
-    if (signal?.aborted) throw Object.assign(new Error("Download cancelled"), { isAbort: true });
-    hash.update(chunk);
+  const stream = fs.createReadStream(filePath);
+  let closed = false;
+  stream.once("close", () => {
+    closed = true;
+  });
+  try {
+    for await (const chunk of stream) {
+      if (signal?.aborted) throw Object.assign(new Error("Download cancelled"), { isAbort: true });
+      hash.update(chunk);
+    }
+  } finally {
+    if (!closed) {
+      stream.destroy();
+      await new Promise((resolve) => {
+        if (closed) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, 200);
+        timer.unref?.();
+        stream.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
   }
   if (hash.digest("hex") !== expectedSha256) {
     throw Object.assign(new Error("Model SHA-256 verification failed"), {
@@ -395,11 +420,13 @@ async function downloadFile(url, destPath, options = {}) {
 }
 
 function createDownloadSignal() {
-  const signal = { aborted: false, onAbort: null };
+  const controller = new AbortController();
+  const signal = { aborted: false, onAbort: null, nativeSignal: controller.signal };
   return {
     signal,
     abort() {
       signal.aborted = true;
+      controller.abort();
       if (typeof signal.onAbort === "function") {
         signal.onAbort();
       }
@@ -481,13 +508,18 @@ async function extractZipWindows(zipPath, destDir) {
 
   const command =
     `Expand-Archive -Force -LiteralPath '${escapePowerShellSingleQuoted(zipPath)}' ` +
-    `-DestinationPath '${escapePowerShellSingleQuoted(destDir)}'`;
+    `-DestinationPath '${escapePowerShellSingleQuoted(destDir)}' -ErrorAction Stop`;
 
   return new Promise((resolve, reject) => {
-    execFile("powershell", ["-NoProfile", "-Command", command], (psError) => {
-      if (psError) reject(new Error(`Zip extraction failed: ${psError.message}`));
-      else resolve();
-    });
+    execFile(
+      "powershell",
+      ["-NoProfile", "-NonInteractive", "-Command", command],
+      { windowsHide: true, timeout: TIMEOUTS.INSTALL, env: windowsPowerShellEnv() },
+      (psError) => {
+        if (psError) reject(new Error(`Zip extraction failed: ${psError.message}`));
+        else resolve();
+      }
+    );
   });
 }
 

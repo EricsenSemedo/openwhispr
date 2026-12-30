@@ -177,6 +177,35 @@ test("a genuine empty completion still shows the empty-response fallback", async
   assert.equal(completionCalls, 0);
 });
 
+test("a whitespace-only response falls back to emptyResponse instead of saving a blank reply", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  globalThis.fetch = async () => {
+    const contentEvent = `data: ${JSON.stringify(createOpenAiChunk({ content: "<think>hidden</think>\n" }))}\n\n`;
+    const finishEvent = `data: ${JSON.stringify(createOpenAiChunk({}, "stop"))}\n\n`;
+    return new Response(`${contentEvent}${finishEvent}data: [DONE]\n\n`, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  let completionCalls = 0;
+  const { captured, getMessages } = await renderChatStreaming(t);
+
+  await captured.sendToAI("hello", [], {
+    onComplete: () => {
+      completionCalls += 1;
+    },
+  });
+
+  const [message] = getMessages();
+  assert.equal(message.content, EMPTY_RESPONSE_TEXT);
+  assert.equal(message.isStreaming, false);
+  assert.equal(completionCalls, 0);
+});
+
 test("a completed response runs its request delivery hook", async (t) => {
   const originalFetch = globalThis.fetch;
   t.after(() => {
@@ -413,7 +442,7 @@ test("cancelling a tool-ineligible raw stream after reading starts shows no erro
   assert.equal(message.isStreaming, false);
 });
 
-test("cloud screen context is sent with its grounding instruction", async (t) => {
+test("a chat attachment is marked manual for IPC and sent with its grounding instruction", async (t) => {
   let streamEndListener;
   let streamOptions;
   const electronAPI = {
@@ -451,6 +480,7 @@ test("cloud screen context is sent with its grounding instruction", async (t) =>
   assert.deepEqual(streamOptions.screenContext, {
     data: "base64-image",
     mediaType: "image/png",
+    manual: true,
   });
   // Background only: no narrating it on small talk, no guessing from cut-off text.
   assert.match(

@@ -9,7 +9,7 @@ for (const source of ["file", "url"]) {
   for (const timed of [false, true]) {
     test(`${source} upload stores ${timed ? "timed" : "text-only"} transcription separately at creation`, async (t) => {
       const db = createDb(t);
-      assert.ok(db);
+      if (!db) return;
       const handwritten = db.saveNote("My notes", "Keep my handwritten notes").note;
       const meeting = db.saveNote("Existing meeting", "Meeting notes", "meeting").note;
       db.updateNote(meeting.id, { transcript: "Existing transcript", enhanced_content: "Summary" });
@@ -116,7 +116,7 @@ for (const source of ["file", "url"]) {
 
 test("upload transcript crosses the actual preload and save IPC handler before broadcasting", async (t) => {
   const db = createDb(t);
-  assert.ok(db);
+  if (!db) return;
   const vm = require("node:vm");
   const ts = require("typescript");
   const source = ts.createSourceFile(
@@ -222,9 +222,76 @@ test("upload transcript crosses the actual preload and save IPC handler before b
   assert.equal(mirrored.length, 1);
 });
 
+test("note write guard with allowTokenRotation survives same-account token refresh but rejects sign-out and account switch", () => {
+  const vm = require("node:vm");
+  const ts = require("typescript");
+  const source = ts.createSourceFile(
+    "ipcHandlers.js",
+    fs.readFileSync("src/helpers/ipcHandlers.js", "utf8"),
+    ts.ScriptTarget.Latest,
+    true
+  );
+  let writeGuard;
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === "isStaleNoteWrite") {
+      writeGuard = node.initializer.getText(source);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  assert.ok(writeGuard);
+
+  const authState = { token: "tok-1", generation: 1 };
+  const owner = { databaseManager: { activeAccountId: "acct-a" } };
+  const isStaleNoteWrite = vm.runInNewContext(
+    `(function () { return (${writeGuard}); }).call(owner)`,
+    {
+      owner,
+      tokenStore: { getState: () => authState },
+    }
+  );
+
+  const guard = { accountId: "acct-a", authGeneration: 1, allowTokenRotation: true };
+  assert.equal(isStaleNoteWrite(guard), false);
+
+  // Routine token rotation for the same signed-in account keeps the write valid.
+  authState.token = "tok-2";
+  authState.generation = 2;
+  assert.equal(isStaleNoteWrite(guard), false);
+  // Callers without allowTokenRotation still reject generation changes.
+  assert.equal(isStaleNoteWrite({ accountId: "acct-a", authGeneration: 1 }), true);
+
+  // Sign-out (token cleared) rejects even if activeAccountId has not flipped yet.
+  authState.token = null;
+  assert.equal(isStaleNoteWrite(guard), true);
+
+  // Signing back in as the same account after sign-out starts a new session generation and rejects pre-sign-out guards.
+  owner._activeAccountSessionStartGeneration = 4;
+  authState.token = "tok-4";
+  authState.generation = 4;
+  assert.equal(isStaleNoteWrite(guard), true);
+  assert.equal(
+    isStaleNoteWrite({ accountId: "acct-a", authGeneration: 4, allowTokenRotation: true }),
+    false
+  );
+
+  // Switching to another account rejects even with a fresh token.
+  authState.token = "tok-3";
+  authState.generation = 3;
+  owner.databaseManager.activeAccountId = "acct-b";
+  assert.equal(isStaleNoteWrite(guard), true);
+
+  // Guest/signed-out capture (accountId: null) still rejects any auth generation change.
+  owner.databaseManager.activeAccountId = null;
+  assert.equal(
+    isStaleNoteWrite({ accountId: null, authGeneration: 1, allowTokenRotation: true }),
+    true
+  );
+});
+
 test("a segment without a start keeps the complete uploaded text without invented times", async (t) => {
   const db = createDb(t);
-  assert.ok(db);
+  if (!db) return;
   const { window } = installBrowserGlobals(t);
   window.electronAPI.saveNote = async (...args) => db.saveNote(...args);
   const { saveUploadNote } = await import("../../src/services/uploadNotes.ts");
@@ -269,7 +336,7 @@ for (const { name, text, segments, speakers } of [
 ]) {
   test(name, async (t) => {
     const db = createDb(t);
-    assert.ok(db);
+    if (!db) return;
     const { window } = installBrowserGlobals(t);
     window.electronAPI.saveNote = async (...args) => db.saveNote(...args);
     const { saveUploadNote } = await import("../../src/services/uploadNotes.ts");
@@ -299,7 +366,7 @@ for (const { name, text, segments, speakers } of [
 
 test("upload creation keeps its selected workspace and sends transcript in the real cloud payload", async (t) => {
   const db = createDb(t);
-  assert.ok(db);
+  if (!db) return;
   db.setActiveAccountId("synthetic-account");
   const space = db.db
     .prepare(

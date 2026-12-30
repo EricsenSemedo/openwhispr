@@ -8,6 +8,14 @@ export interface ConnectorPreviewNote {
   values?: Record<string, string>;
 }
 
+export interface SalesforcePreviewField {
+  key: string;
+  name: string;
+  label: string;
+  before: string;
+  maxLength: number;
+}
+
 export interface ConnectorPreview {
   /** i18n suffix under connectors.approval.headers (e.g. "default", "post"). */
   verbKey: string;
@@ -22,7 +30,24 @@ export interface ConnectorPreview {
    * connector sets `body` to the same text as `fields.body`.
    */
   fields?: Record<string, string | string[]>;
+  /**
+   * The channel id a Slack channel post's picker starts on. Only a card that
+   * lets the user choose another channel has one (never a thread reply or DM).
+   */
+  channel?: string;
+  salesforceFields?: SalesforcePreviewField[];
 }
+
+/** Somewhere a card can send to instead: one of the bound login's Slack channels. */
+export interface ConnectorDestination {
+  id: string;
+  label: string;
+}
+
+export type ConnectorDestinationsResult =
+  | { status: "ok"; destinations: ConnectorDestination[] }
+  | { status: "failed"; errorCode: string }
+  | { status: "unavailable"; reason: string };
 
 /** What Send commits: a fields preview's fields, otherwise title and body. */
 export interface ConnectorEdits {

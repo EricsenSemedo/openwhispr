@@ -15,6 +15,8 @@ const plasmaCorrections = new Map();
 let plasmaRefreshes = 0;
 const screenListeners = new Map();
 const created = [];
+let uiLanguage = "en";
+const localizedMenus = [];
 
 const contains = (area, point) =>
   point.x >= area.x &&
@@ -47,6 +49,9 @@ class FakeBrowserWindow {
   }
   on(event, listener) {
     this.listeners.set(event, listener);
+  }
+  setTitle(title) {
+    this.title = title;
   }
   setContentProtection(value) {
     this.calls.push(["setContentProtection", value]);
@@ -89,6 +94,10 @@ class FakeBrowserWindow {
   setFocusable(value) {
     this.calls.push(["setFocusable", value]);
   }
+  setIgnoreMouseEvents(ignore, options) {
+    this.ignoringMouse = ignore && options?.forward === true ? "forward" : ignore;
+    this.calls.push(["setIgnoreMouseEvents", ignore, options]);
+  }
   focus() {
     this.focused = true;
     this.calls.push(["focus"]);
@@ -104,7 +113,12 @@ Module._load = function loadWithStubs(request, parent, isMain) {
   if (request === "electron") {
     return {
       BrowserWindow: FakeBrowserWindow,
-      Menu: { buildFromTemplate: () => ({ popup() {} }) },
+      Menu: {
+        buildFromTemplate: (template) => {
+          localizedMenus.push(template);
+          return { popup() {} };
+        },
+      },
       screen: {
         getAllDisplays: () => displays,
         getCursorScreenPoint: () => cursor,
@@ -115,6 +129,16 @@ Module._load = function loadWithStubs(request, parent, isMain) {
     };
   }
   if (request === "./debugLogger") return { warn() {}, debug() {}, info() {} };
+  if (request === "./i18nMain") {
+    const en = require("../../src/locales/en/translation.json");
+    const uk = require("../../src/locales/uk/translation.json");
+    return {
+      i18nMain: {
+        t: (key) =>
+          key.split(".").reduce((value, part) => value[part], uiLanguage === "uk" ? uk : en),
+      },
+    };
+  }
   if (request === "./plasmaWorkAreas") {
     return {
       plasmaWorkAreas: {
@@ -145,7 +169,11 @@ Module._load = function loadWithStubs(request, parent, isMain) {
   return originalLoad.call(this, request, parent, isMain);
 };
 const { AgentWindowManager } = require("../../src/helpers/agentWindowManager");
-const { AGENT_LAYOUT_SIZES, WAITING_PILL_SIZE } = require("../../src/helpers/agentWindowPlacement");
+const {
+  AGENT_LAYOUT_SIZES,
+  CALL_WINDOW_LIFT,
+  WAITING_PILL_SIZE,
+} = require("../../src/helpers/agentWindowPlacement");
 Module._load = originalLoad;
 
 function createWindowManager(overrides = {}) {
@@ -179,6 +207,21 @@ async function openedManager({ platform = "darwin", windowManager = createWindow
 }
 
 const fromAgent = (win) => ({ sender: win.webContents, senderFrame: win.webContents.mainFrame });
+
+test("only a focused or listening agent window blocks a selection transform", async () => {
+  const { manager, win } = await openedManager();
+  assert.equal(win.visible, true);
+  assert.equal(manager.blocksSelectionTransforms(), false, "open beside the app being edited");
+
+  win.focused = true;
+  assert.equal(manager.blocksSelectionTransforms(), true);
+  win.focused = false;
+
+  for (const voiceState of ["recording", "transcribing"]) {
+    manager.voiceState = voiceState;
+    assert.equal(manager.blocksSelectionTransforms(), true, voiceState);
+  }
+});
 
 for (const platform of ["darwin", "win32", "linux"]) {
   test(`a dragged dock keeps dictation clearance on drag and reopen on ${platform}`, async (t) => {
@@ -276,6 +319,79 @@ for (const platform of ["darwin", "win32", "linux"]) {
     assert.equal(win.bounds.x + win.bounds.width / 2, 620);
   });
 }
+
+for (const platform of ["win32", "linux"]) {
+  test(`on ${platform} a call's compact pill holds still under a drag, and the transcript's pill opens where it was`, async (t) => {
+    cursor = { x: 720, y: 400 };
+    const { manager, win } = await openedManager({ platform });
+    t.after(() => manager.dragManager.cleanup());
+    manager.setLayout(fromAgent(win), { layout: "pill", focus: false, call: true });
+    const before = { ...win.bounds };
+    manager.setDragging(fromAgent(win), true);
+    manager.dragManager.updateWindowPosition();
+    assert.deepEqual(win.bounds, before, "a drag that hasn't moved leaves the window in place");
+    cursor = { x: 620, y: 300 };
+    manager.dragManager.updateWindowPosition();
+    manager.setDragging(fromAgent(win), false);
+    const pillBottom = win.bounds.y + win.bounds.height - 8;
+    manager.setLayout(fromAgent(win), { layout: "modal", focus: false });
+    assert.equal(win.bounds.y + win.bounds.height - 8 - CALL_WINDOW_LIFT, pillBottom);
+    assert.ok(!win.calls.some(([name]) => name === "setIgnoreMouseEvents"));
+  });
+}
+
+test("on macOS a call's pill keeps the transcript's window, and clicks pass through all but what it shows", async (t) => {
+  cursor = { x: 720, y: 400 };
+  const { manager, win } = await openedManager();
+  t.after(() => manager.dragManager.cleanup());
+  const resizes = () => win.calls.filter(([name]) => name === "setBounds").length;
+
+  manager.setLayout(fromAgent(win), { layout: "modal", focus: false });
+  const transcript = { ...win.bounds };
+  const count = resizes();
+  manager.setLayout(fromAgent(win), { layout: "pill", focus: false, call: true });
+  assert.equal(resizes(), count, "Minimize resizes nothing");
+  assert.deepEqual(win.bounds, transcript);
+  manager.setLayout(fromAgent(win), { layout: "modal", focus: false });
+  assert.equal(resizes(), count, "Expand resizes nothing");
+
+  manager.setLayout(fromAgent(win), { layout: "pill", focus: false, call: true });
+  manager.setDragging(fromAgent(win), true);
+  manager.dragManager.updateWindowPosition();
+  assert.deepEqual(win.bounds, transcript, "a drag that hasn't moved leaves the window in place");
+  cursor = { x: 620, y: 300 };
+  manager.dragManager.updateWindowPosition();
+  manager.setDragging(fromAgent(win), false);
+  const dragged = { ...win.bounds };
+  manager.setLayout(fromAgent(win), { layout: "modal", focus: false });
+  assert.deepEqual(win.bounds, dragged, "the transcript opens where the pill was dragged");
+
+  // A card above the pill has a window of its own size, lifted so its pill sits where the transcript's does.
+  manager.setLayout(fromAgent(win), {
+    layout: "standalone",
+    focus: false,
+    call: true,
+    contentHeight: 200,
+  });
+  assert.notEqual(win.bounds.height, dragged.height);
+  assert.equal(win.bounds.y + win.bounds.height + CALL_WINDOW_LIFT, dragged.y + dragged.height);
+  assert.equal(win.ignoringMouse, false, "a card above the pill takes clicks");
+
+  // Clicks pass through the empty part of the pill's window, never the pill itself.
+  manager.setLayout(fromAgent(win), { layout: "pill", focus: false, call: true });
+  assert.equal(win.ignoringMouse, "forward");
+  manager.setPointerOverContent({}, true);
+  assert.equal(win.ignoringMouse, "forward", "another window can't take the clicks");
+  manager.setPointerOverContent(fromAgent(win), true);
+  assert.equal(win.ignoringMouse, false, "over the pill, the window takes the click");
+  manager.setPointerOverContent(fromAgent(win), false);
+  assert.equal(win.ignoringMouse, "forward");
+  manager.setLayout(fromAgent(win), { layout: "modal", focus: false });
+  assert.equal(win.ignoringMouse, false, "the transcript takes every click");
+  manager.setLayout(fromAgent(win), { layout: "pill", focus: false, call: true });
+  manager.hide(fromAgent(win));
+  assert.equal(win.ignoringMouse, false, "the next show takes clicks again");
+});
 
 test("dragging stays in the lower centered region and stops when the modal leaves", async (t) => {
   cursor = { x: 720, y: 400 };
@@ -466,6 +582,30 @@ test("on Windows the window sits above the whole dictation window, which takes e
     windowManager: createWindowManager({ _panelStartPosition: "center", mainWindow }),
   });
   assert.equal(win.bounds.y + win.bounds.height, 768);
+});
+
+test("Windows nudges the pill's size on every show so button presses reach it again", async () => {
+  for (const [platform, expected] of [
+    ["win32", 2],
+    ["darwin", 0],
+    ["linux", 0],
+  ]) {
+    cursor = { x: 100, y: 100 };
+    const { manager, win } = await openedManager({ platform });
+    const shown = { ...win.bounds };
+    assert.equal(manager.hide(fromAgent(win)), true);
+    win.calls.length = 0;
+
+    // Shown again at the same bounds: nothing else resizes it (#3723).
+    manager.handleHotkey();
+    await new Promise((resolve) => setImmediate(resolve));
+    const setBounds = win.calls.filter(([name]) => name === "setBounds").map(([, b]) => b);
+    assert.equal(setBounds.length, expected, platform);
+    if (expected) {
+      assert.deepEqual(setBounds, [{ ...shown, width: shown.width + 1 }, shown]);
+    }
+    assert.deepEqual(win.bounds, shown, platform);
+  }
 });
 
 test("Ask assistant opens on the cursor's display, not the last dictation target's", async () => {
@@ -713,6 +853,24 @@ test("the dictation window hears when the agent takes and releases the mic", asy
   ]);
 });
 
+test("main hears each step of the agent's take once, including a crash that ends it", async () => {
+  const states = [];
+  const windowManager = createWindowManager({
+    onAgentVoiceStateChanged: (state) => states.push(state),
+  });
+  const { manager, win } = await openedManager({ windowManager });
+
+  manager.setVoiceState(fromAgent(win), "recording", "take-1");
+  manager.setVoiceState(fromAgent(win), "recording", "take-1");
+  manager.setVoiceState(fromAgent(win), "transcribing", "take-1");
+  manager.setVoiceState(fromAgent(win), "idle", "take-1");
+  assert.deepEqual(states, ["recording", "transcribing", "idle"]);
+
+  manager.setVoiceState(fromAgent(win), "recording", "take-2");
+  win.contentsListeners.get("render-process-gone")({}, { reason: "crashed" });
+  assert.equal(states.at(-1), "idle");
+});
+
 test("a crashed renderer releases the mic and the next press recreates the window", async () => {
   const { manager, win } = await openedManager();
   manager.setVoiceState(fromAgent(win), "recording", "take-1");
@@ -724,6 +882,15 @@ test("a crashed renderer releases the mic and the next press recreates the windo
 
   manager.handleHotkey();
   assert.notEqual(manager.window, win);
+});
+
+test("a renderer that crashed mid-call leaves no call layout for the next window", async () => {
+  const { manager, win } = await openedManager();
+  manager.setLayout(fromAgent(win), { layout: "pill", focus: false, call: true });
+  assert.equal(manager.call, true);
+
+  win.contentsListeners.get("render-process-gone")({}, { reason: "crashed" });
+  assert.equal(manager.call, false);
 });
 
 test("a reloaded renderer starts hidden and without a take, like a new one", async () => {
@@ -769,6 +936,15 @@ test("closing hides instead of destroying, tells the renderer, and the next show
   assert.equal(manager.window, win);
 });
 
+test("closing the control panel during quit does not request renderer cleanup over disposed IPC", async () => {
+  const windowManager = createWindowManager();
+  const { manager, win } = await openedManager({ windowManager });
+  win.sent.length = 0;
+  windowManager.isQuitting = true;
+  manager.dismiss();
+  assert.deepEqual(win.sent, []);
+});
+
 test("onboarding refuses the hotkey and dismisses an open window", async () => {
   const windowManager = createWindowManager();
   const { manager, win } = await openedManager({ windowManager });
@@ -807,21 +983,50 @@ test("a wake-word command carries its selection as context from another app", as
   ]);
 });
 
+test("a wake-word command carries the route and workspace it was spoken on", async () => {
+  const { manager, win } = await openedManager();
+  win.sent.length = 0;
+
+  manager.deliverCommand({
+    text: "what's next",
+    inferenceRoute: "managed:member:workspace-a",
+    workspaceId: "workspace-a",
+  });
+  assert.deepEqual(win.sent, [
+    {
+      channel: "agent-window-command",
+      payload: {
+        text: "what's next",
+        inferenceRoute: "managed:member:workspace-a",
+        workspaceId: "workspace-a",
+        attachment: null,
+        selectedContext: null,
+      },
+    },
+  ]);
+});
+
 test("a command waiting for the renderer is dropped if its account was replaced meanwhile", async () => {
   const { manager, win } = await openedManager();
   win.contentsListeners.get("did-navigate")({}, "http://app/?agent=true", 200, "OK");
   win.sent.length = 0;
 
   let current = true;
-  assert.equal(manager.deliverCommand({ text: "what's next" }, { isCurrent: () => current }), true);
+  const droppedDelivery = manager.deliverCommand(
+    { text: "what's next" },
+    { isCurrent: () => current }
+  );
   assert.deepEqual(win.sent, [], "the new renderer is not ready yet");
   current = false;
   manager.markReady(fromAgent(win));
+  assert.equal(await droppedDelivery, false);
+  assert.equal(win.visible, false, "the window hides instead of staying open empty");
   assert.deepEqual(win.sent, []);
 
   win.contentsListeners.get("did-navigate")({}, "http://app/?agent=true", 200, "OK");
-  manager.deliverCommand({ text: "what's next" }, { isCurrent: () => true });
+  const delivered = manager.deliverCommand({ text: "what's next" }, { isCurrent: () => true });
   manager.markReady(fromAgent(win));
+  assert.equal(await delivered, true);
   assert.equal(win.sent.at(-1).channel, "agent-window-command");
 });
 
@@ -859,5 +1064,154 @@ test("on KDE the window stays above each monitor's own panel", async () => {
     assert.equal(bottom(), 1020 - 4, "a display change, on the window's display");
   } finally {
     plasmaCorrections.clear();
+  }
+});
+
+test("a request takes the Slack window title of the latest press, and keeps it while the window shows", async (t) => {
+  const eng = {
+    appSignature: "Slack com.tinyspeck.slackmacgap",
+    windowTitle: "eng (Channel) - Acme - Slack",
+  };
+  let context = eng;
+  const { manager, win } = await openedManager({
+    windowManager: createWindowManager({
+      selectionManager: { captureTarget: async () => {}, getTargetAppContext: async () => context },
+    }),
+  });
+  t.after(() => manager.dragManager.cleanup());
+  const title = () => manager.slackWindowTitle(fromAgent(win));
+  const startRequest = () => manager.requestStarted(fromAgent(win));
+  const otherWindow = { sender: {}, senderFrame: {} };
+
+  assert.equal(await title(), null, "a press alone starts no request");
+  manager.requestStarted(otherWindow);
+  assert.equal(await title(), null, "only this window starts its requests");
+  startRequest();
+  assert.equal(await title(), eng.windowTitle);
+  assert.equal(await manager.slackWindowTitle(otherWindow), null, "never another window's request");
+
+  // A press that starts no request (answering a card by voice, showing the
+  // running reply) never moves the running request's post.
+  context = { appSignature: "Slack", windowTitle: "random (Channel) - Acme - Slack" };
+  manager.handleHotkey();
+  assert.equal(await title(), eng.windowTitle, "the running request keeps its press");
+  startRequest();
+  assert.equal(await title(), "random (Channel) - Acme - Slack", "the next request takes it");
+
+  manager.hide(fromAgent(win));
+  assert.equal(await title(), null, "gone once the window hides");
+  startRequest();
+  assert.equal(await title(), null, "a request after the hide was pressed over nothing");
+
+  // A wake word reads the window it was spoken over.
+  context = eng;
+  manager.deliverCommand({ text: "post my update to Slack" });
+  startRequest();
+  assert.equal(await title(), eng.windowTitle);
+
+  context = { appSignature: "TextEdit com.apple.TextEdit", windowTitle: "eng" };
+  manager.handleHotkey();
+  startRequest();
+  assert.equal(await title(), null, "a press over another app");
+
+  context = { appSignature: "Slack", windowTitle: "leads (Channel) - Acme - Slack" };
+  manager.handleHotkey();
+  manager._forget();
+  // The tray's Ask assistant makes a new window, which was pressed over nothing.
+  manager.open();
+  manager.requestStarted(fromAgent(manager.window));
+  assert.equal(await manager.slackWindowTitle(fromAgent(manager.window)), null);
+});
+
+test("a Slack window title that can't be read is no title, and nothing is left unhandled", async (t) => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const { manager, win } = await openedManager({
+    windowManager: createWindowManager({
+      selectionManager: {
+        captureTarget: async () => {},
+        getTargetAppContext: () => {
+          throw new Error("helper gone");
+        },
+      },
+    }),
+  });
+  t.after(() => manager.dragManager.cleanup());
+  manager.requestStarted(fromAgent(win));
+  assert.equal(await manager.slackWindowTitle(fromAgent(win)), null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
+});
+
+test("on macOS click-through stays off during a drag and pointerOverContent resets on hide", async (t) => {
+  const { manager, win } = await openedManager({ platform: "darwin" });
+  t.after(() => manager.dragManager.cleanup());
+  manager.setLayout(fromAgent(win), { layout: "pill", call: true, focus: false });
+  manager.setPointerOverContent(fromAgent(win), true);
+  assert.equal(manager.passingClicks, false);
+
+  // Starting a drag then moving the cursor outside the clamped window must not
+  // turn click-through back on mid-drag (which would swallow mouseUp).
+  manager.setDragging(fromAgent(win), true);
+  manager.setPointerOverContent(fromAgent(win), false);
+  assert.equal(manager.passingClicks, false, "click-through stays off while dragging");
+  manager.setDragging(fromAgent(win), false);
+  assert.equal(manager.passingClicks, true, "click-through resumes once drag ends");
+
+  // Hiding while pointerOverContent is true resets it so the next call pill passes clicks.
+  manager.setPointerOverContent(fromAgent(win), true);
+  manager.hide(fromAgent(win));
+  assert.equal(manager.pointerOverContent, false);
+  manager.setLayout(fromAgent(win), { layout: "pill", call: true, focus: false });
+  assert.equal(manager.passingClicks, true);
+});
+
+test("_clearPressSlackTitle drops a stale Slack window title before the next request", async (t) => {
+  const eng = { appSignature: "Slack", windowTitle: "eng (Channel) - Acme - Slack" };
+  const { manager, win } = await openedManager({
+    windowManager: createWindowManager({
+      selectionManager: { captureTarget: async () => {}, getTargetAppContext: async () => eng },
+    }),
+  });
+  t.after(() => manager.dragManager.cleanup());
+  manager.requestStarted(fromAgent(win));
+  assert.equal(await manager.slackWindowTitle(fromAgent(win)), eng.windowTitle);
+
+  manager._clearPressSlackTitle();
+  manager.requestStarted(fromAgent(win));
+  assert.equal(await manager.slackWindowTitle(fromAgent(win)), null);
+});
+
+test("assistant window title and copy menu follow the selected UI language", () => {
+  const manager = new AgentWindowManager(createWindowManager(), { platform: "win32" });
+  try {
+    // Safe no-op before a window is created.
+    manager.refreshLocalizedUi();
+
+    uiLanguage = "uk";
+    manager.prewarm();
+    const win = manager.window;
+    assert.equal(win.options.title, "Асистент");
+    win.contentsListeners.get("did-finish-load")();
+    assert.equal(win.title, "Асистент");
+    win.contentsListeners.get("context-menu")({}, { selectionText: "текст" });
+    assert.deepEqual(localizedMenus.at(-1), [{ role: "copy", label: "Копіювати" }]);
+
+    uiLanguage = "en";
+    manager.refreshLocalizedUi();
+    assert.equal(win.title, "Assistant");
+    win.contentsListeners.get("context-menu")({}, { selectionText: "text" });
+    assert.deepEqual(localizedMenus.at(-1), [{ role: "copy", label: "Copy" }]);
+
+    // Safe no-op once the window is destroyed.
+    win.destroyed = true;
+    uiLanguage = "uk";
+    manager.refreshLocalizedUi();
+    assert.equal(win.title, "Assistant");
+  } finally {
+    uiLanguage = "en";
+    localizedMenus.length = 0;
   }
 });

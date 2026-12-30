@@ -31,6 +31,7 @@ const KNOWN_BYOK_PROVIDER_IDS: Record<PolicyScope, ReadonlySet<string>> = {
   ]),
   llm: new Set([
     ...modelRegistryData.cloudProviders.map((provider) => provider.id),
+    "assemblyai", // Its Dictation endpoint always runs a provider-hosted rewrite.
     "custom",
     "openrouter",
   ]),
@@ -220,9 +221,53 @@ export function isAgentAllowed(state: PolicyDecisionSnapshot): boolean {
   return managedPolicyDecision(state, (policy) => policy.features.agentEnabled);
 }
 
+export type ApiAccessRestriction = "disabled" | "versionBlocked" | "unresolved";
+
+/**
+ * Why personal API keys and MCP are unavailable, or null when they aren't
+ * restricted. A policy still loading restricts nothing: most members have no
+ * managed workspace, and the API refuses keys itself while access is off.
+ */
+export function apiAccessRestriction(state: PolicyDecisionSnapshot): ApiAccessRestriction | null {
+  if (state.status === "idle" || state.status === "loading" || state.status === "unmanaged")
+    return null;
+  const policy = managedPolicy(state);
+  if (!policy) return "unresolved";
+  if (policy.features.apiAccessEnabled === false) return "disabled";
+  if (isUpdateRequiredByOrg(state)) return "versionBlocked";
+  return isPolicyActionAllowed(state) ? null : "unresolved";
+}
+
+/** A required Anthropic connection is the only permitted destination for workspace AI text. */
+export function requiresManagedAnthropic(llm: OrgPolicy["llm"] | undefined): boolean {
+  return (
+    llm?.allowedModes.length === 1 &&
+    llm.allowedModes[0] === "enterprise" &&
+    llm.allowedEnterpriseProviders.length === 1 &&
+    llm.allowedEnterpriseProviders[0] === "anthropic"
+  );
+}
+
+/** Workspace AI text may use Anthropic but never OpenWhispr's hosted processing. Mirrors the API. */
+export function keepsTextOffHostedProcessing(llm: OrgPolicy["llm"]): boolean {
+  return (
+    llm.allowedModes.includes("enterprise") &&
+    llm.allowedEnterpriseProviders.includes("anthropic") &&
+    !llm.allowedModes.includes("openwhispr")
+  );
+}
+
+/** Whether OpenWhispr hosted processing is allowed under the current policy snapshot. */
+export function isHostedProcessingAllowed(state: PolicyDecisionSnapshot): boolean {
+  return managedPolicyDecision(state, (policy) => !keepsTextOffHostedProcessing(policy.llm));
+}
+
 /** Whether the agent's web_search tool is allowed. */
 export function isWebSearchAllowed(state: PolicyDecisionSnapshot): boolean {
-  return managedPolicyDecision(state, (policy) => policy.features.webSearchEnabled);
+  return managedPolicyDecision(
+    state,
+    (policy) => policy.features.webSearchEnabled && !keepsTextOffHostedProcessing(policy.llm)
+  );
 }
 
 /** Whether a resolved org policy turned web search off (not one still loading). */
@@ -258,6 +303,28 @@ export function isConnectorsAllowed(state: PolicyDecisionSnapshot): boolean {
  */
 export function isConnectorsBlockedByOrg(state: PolicyDecisionSnapshot): boolean {
   return state.status === "managed" && isPolicyActionAllowed(state) && !isConnectorsAllowed(state);
+}
+
+/**
+ * Whether the assistant may execute desktop UI actions. Requires the agent and
+ * screen context to be permitted; absent `desktopControlEnabled` on older servers
+ * means allowed.
+ */
+export function isDesktopControlAllowed(state: PolicyDecisionSnapshot): boolean {
+  return managedPolicyDecision(
+    state,
+    (policy) =>
+      policy.features.agentEnabled &&
+      policy.features.screenContextEnabled !== false &&
+      policy.features.desktopControlEnabled !== false
+  );
+}
+
+/** Whether a resolved org policy turned desktop UI control off. */
+export function isDesktopControlBlockedByOrg(state: PolicyDecisionSnapshot): boolean {
+  return (
+    state.status === "managed" && isPolicyActionAllowed(state) && !isDesktopControlAllowed(state)
+  );
 }
 
 const warnedUnknownRequiredModelIds = new Set<string>();
@@ -514,11 +581,16 @@ export function resolveEffectivePolicySelection(
     };
   }
   if (mode === "enterprise") {
+    // Personal Anthropic shares its id with workspace-managed Anthropic, which
+    // has no manual route, so a text provider chosen in another mode never
+    // carries into enterprise mode.
+    const carriesOver = selection.mode === "enterprise" || scope !== "llm";
     return {
       mode,
-      provider: allowedEnterpriseProviders.includes(selection.provider)
-        ? selection.provider
-        : allowedEnterpriseProviders[0],
+      provider:
+        carriesOver && allowedEnterpriseProviders.includes(selection.provider)
+          ? selection.provider
+          : allowedEnterpriseProviders[0],
     };
   }
   return { mode, provider: selection.provider };
@@ -540,22 +612,52 @@ export function isLlmSelectionAllowed(
   return true;
 }
 
+export const ASSEMBLYAI_DICTATION_MODEL = "dictation";
+
+export function isAssemblyAiRewriteAllowedByPolicy(state: PolicyDecisionSnapshot): boolean {
+  return isLlmSelectionAllowed(state, { mode: "providers", provider: "assemblyai" });
+}
+
+export function isGeminiSmartCleanupAllowedByPolicy(state: PolicyDecisionSnapshot): boolean {
+  return isLlmSelectionAllowed(state, { mode: "providers", provider: "gemini" });
+}
+
 export interface TranscriptionSelection {
   mode: InferenceMode;
   provider: string;
   model?: string;
 }
 
+export function isByokTranscriptionAllowed(
+  state: PolicyDecisionSnapshot,
+  provider: string,
+  model?: string,
+  allowsPersonalCleanup?: () => boolean
+): boolean {
+  return (
+    isModeAllowedByPolicy(state, "transcription", "providers") &&
+    isProviderAllowedByPolicy(state, "transcription", provider) &&
+    (provider !== "assemblyai" ||
+      model?.trim() !== ASSEMBLYAI_DICTATION_MODEL ||
+      (isAssemblyAiRewriteAllowedByPolicy(state) && (allowsPersonalCleanup?.() ?? true)))
+  );
+}
+
 export function isTranscriptionSelectionAllowed(
   state: PolicyDecisionSnapshot,
-  selection: TranscriptionSelection
+  selection: TranscriptionSelection,
+  allowsPersonalCleanup?: () => boolean
 ): boolean {
   if (selection.mode === "local")
     return isLocalModelAllowedByPolicy(state, "transcription", selection.model ?? "");
+  if (selection.mode === "providers")
+    return isByokTranscriptionAllowed(
+      state,
+      selection.provider,
+      selection.model,
+      allowsPersonalCleanup
+    );
   if (!isModeAllowedByPolicy(state, "transcription", selection.mode)) return false;
-  if (selection.mode === "providers") {
-    return isProviderAllowedByPolicy(state, "transcription", selection.provider);
-  }
   if (selection.mode === "enterprise") {
     return isTranscriptionEnterpriseProviderAllowed(state, selection.provider);
   }
@@ -564,10 +666,10 @@ export function isTranscriptionSelectionAllowed(
 
 export type TranscriptionPolicyContext = "dictation" | "meeting" | "upload";
 
-export function getTranscriptionSelection(
+export function getLocalTranscriptionModel(
   settings: SettingsState,
   context: TranscriptionPolicyContext
-): TranscriptionSelection {
+): string {
   const prefix = context === "dictation" ? "" : context;
   const read = (
     key: "localTranscriptionProvider" | "whisperModel" | "parakeetModel" | "cohereModel"
@@ -576,7 +678,7 @@ export function getTranscriptionSelection(
     return (settings[contextKey as keyof SettingsState] as string) || settings[key];
   };
   const provider = read("localTranscriptionProvider");
-  const model = settings.policyBlockedLocalScopes?.includes(context)
+  return settings.policyBlockedLocalScopes?.includes(context)
     ? ""
     : read(
         provider === "whisper"
@@ -585,22 +687,36 @@ export function getTranscriptionSelection(
             ? "cohereModel"
             : "parakeetModel"
       );
+}
+
+export function getTranscriptionSelection(
+  settings: SettingsState,
+  context: TranscriptionPolicyContext
+): TranscriptionSelection {
+  const localModel = getLocalTranscriptionModel(settings, context);
   if (context === "meeting") {
     return {
-      model,
+      model:
+        settings.meetingTranscriptionMode === "providers"
+          ? settings.meetingCloudTranscriptionModel || settings.cloudTranscriptionModel
+          : localModel,
       mode: settings.meetingTranscriptionMode,
       provider: settings.meetingCloudTranscriptionProvider || settings.cloudTranscriptionProvider,
     };
   }
   if (context === "upload") {
     return {
-      model,
+      model:
+        settings.uploadTranscriptionMode === "providers"
+          ? settings.uploadCloudTranscriptionModel
+          : localModel,
       mode: settings.uploadTranscriptionMode,
       provider: settings.uploadCloudTranscriptionProvider || settings.cloudTranscriptionProvider,
     };
   }
   return {
-    model,
+    model:
+      settings.transcriptionMode === "providers" ? settings.cloudTranscriptionModel : localModel,
     mode: settings.transcriptionMode,
     provider: settings.cloudTranscriptionProvider,
   };
@@ -609,11 +725,29 @@ export function getTranscriptionSelection(
 export function isTranscriptionContextAllowed(
   state: PolicyDecisionSnapshot,
   settings: SettingsState,
-  context: TranscriptionPolicyContext
+  context: TranscriptionPolicyContext,
+  allowsPersonalCleanup?: () => boolean
 ): boolean {
   return (
     isAudioFeatureAllowed(state, context) &&
-    isTranscriptionSelectionAllowed(state, getTranscriptionSelection(settings, context))
+    isTranscriptionSelectionAllowed(
+      state,
+      getTranscriptionSelection(settings, context),
+      allowsPersonalCleanup
+    )
+  );
+}
+
+/** A removed personal model may open the chooser before an allowed replacement exists. */
+export function canChooseMeetingModel(
+  state: PolicyDecisionSnapshot,
+  settings: Pick<SettingsState, "meetingTranscriptionMode" | "meetingRemovedLocalModel">
+): boolean {
+  return (
+    settings.meetingTranscriptionMode === "local" &&
+    !!settings.meetingRemovedLocalModel &&
+    isAudioFeatureAllowed(state, "meeting") &&
+    isModeAllowedByPolicy(state, "transcription", "local")
   );
 }
 

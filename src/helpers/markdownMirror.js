@@ -12,11 +12,17 @@ const UNSAFE_NAME_CHARACTERS = new RegExp(UNSAFE_NAME_CHARACTER.source, "g");
 // What a name made safe ends with, so a name typed that way is made safe too
 // and can never land on another's directory.
 const SAFE_NAME_SUFFIX = / \([0-9a-f]{8}\)$/i;
+// A folder's directory sits beside note files (its space's root notes, or its
+// parent folder's), so a name that reads as one, or as one kept aside, is made
+// safe too and never takes a note file's name.
+const NOTE_FILE_NAME = /^(?:edited-(?:\d+-)?)?\d+-.*\.(?:md|txt)$/i;
 // Leaves room in a 255-byte file name for the note id, "-transcript.md" and a
 // temporary file's suffix.
 const MAX_SLUG_BYTES = 150;
 
 const CASE_RENAME_RETRY_MS = 1000;
+// "<name> (moving)", then "(moving 2)" and on: a folder stepping aside needs one free.
+const MAX_PARKING_NAMES = 20;
 const BUSY_DIRECTORY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 const SYSTEM_LEFTOVERS = new Set([".DS_Store", "Thumbs.db", "desktop.ini"]);
@@ -129,15 +135,11 @@ class MarkdownMirror {
     this._deferredCaseRenames.clear();
     this._oldLayoutIndex = null;
     this._oldFolderNames = new Set(["Personal"]);
-    try {
-      fs.mkdirSync(basePath, { recursive: true });
-      // Keep existing ledger keys while using native spelling for filesystem safety.
-      this._ledgerBasePath = fs.realpathSync(basePath);
-      this._baseRealPath = fs.realpathSync.native(basePath);
-      debugLogger.debug("Markdown mirror initialized", { basePath }, "note-files");
-    } catch (err) {
-      debugLogger.error("Failed to init markdown mirror", { error: err.message }, "note-files");
-    }
+    fs.mkdirSync(basePath, { recursive: true });
+    // Keep existing ledger keys while using native spelling for filesystem safety.
+    this._ledgerBasePath = fs.realpathSync(basePath);
+    this._baseRealPath = fs.realpathSync.native(basePath);
+    debugLogger.debug("Markdown mirror initialized", { basePath }, "note-files");
   }
 
   getBasePath() {
@@ -157,7 +159,8 @@ class MarkdownMirror {
       Buffer.byteLength(raw, "utf8") > MAX_FOLDER_NAME_BYTES ||
       UNSAFE_NAME_CHARACTER.test(raw) ||
       WINDOWS_RESERVED_NAME.test(raw) ||
-      SAFE_NAME_SUFFIX.test(raw);
+      SAFE_NAME_SUFFIX.test(raw) ||
+      NOTE_FILE_NAME.test(raw);
     if (!needsChange) return raw;
 
     let readable = "";
@@ -279,6 +282,8 @@ class MarkdownMirror {
       .replace(/[/\\?%*:|"<>]/g, "-")
       .trim()
       .replace(/\s+/g, "-")
+      // After the whitespace rules, so tabs and line breaks keep their slugs.
+      .replace(/[\u0000-\u001f]/g, "-")
       .toLowerCase();
     let cut = "";
     for (const character of Array.from(slug).slice(0, 60)) {
@@ -326,13 +331,24 @@ class MarkdownMirror {
     return this._ledger.files(this._ledgerBasePath);
   }
 
+  // A relocation leaves a note's old row, without a hash, until the note is written
+  // again; once its file is gone it holds nothing.
+  isEmptyRecord(entry) {
+    if (!this._baseRealPath || entry.kind === "dir" || entry.hash !== null) return false;
+    try {
+      return !fs.lstatSync(this._absolutePath(entry.relPath), { throwIfNoEntry: false });
+    } catch {
+      return false;
+    }
+  }
+
   _recorded(noteId, kind) {
     return this._ledger
       .files(this._ledgerBasePath, noteId)
       .filter((entry) => entry.ownerId === noteId && entry.kind === kind);
   }
 
-  _isPristine(entry) {
+  _isPristine(entry, { throwIfUnreadable = false } = {}) {
     try {
       const filePath = this._absolutePath(entry.relPath);
       this._assertWritableFilePath(filePath);
@@ -340,7 +356,10 @@ class MarkdownMirror {
       if (stats.isSymbolicLink() || !stats.isFile()) return false;
       const text = fs.readFileSync(filePath, "utf-8");
       return hashOf(text) === entry.hash || hashOf(normalizeLineEndings(text)) === entry.hash;
-    } catch {
+    } catch (error) {
+      if (throwIfUnreadable && error.code && !["ENOENT", "ENOTDIR"].includes(error.code)) {
+        throw error;
+      }
       return false;
     }
   }
@@ -667,6 +686,29 @@ class MarkdownMirror {
     }
   }
 
+  isSameDirectory(leftPath, rightPath) {
+    return !!leftPath && !!rightPath && this._isSameFile(leftPath, rightPath);
+  }
+
+  // Moves a folder's directory aside to a free sibling, "<name> (moving)", for a
+  // move that has to free the spelling first; the folder then moves on from there.
+  // Answers where it went, or null where it stayed.
+  parkFolderDir(oldRelPath, location, folderId) {
+    const { segments } = this._toLocation(location);
+    for (let attempt = 1; attempt <= MAX_PARKING_NAMES; attempt++) {
+      const suffix = attempt === 1 ? " (moving)" : ` (moving ${attempt})`;
+      const parked = {
+        ...location,
+        segments: [...segments.slice(0, -1), segments.at(-1) + suffix],
+      };
+      if (this.getFolderPath(parked)) continue;
+      if (!this.relocateFolderDir(oldRelPath, parked, folderId)) return null;
+      const parkedPath = this._resolveFolderPath(parked);
+      return parkedPath ? this._relPath(parkedPath) : null;
+    }
+    return null;
+  }
+
   // The coordinator proves exclusive ownership before moving a whole folder.
   // Keep old file records until their metadata is refreshed, including after a restart.
   relocateFolderDir(oldRelPath, location, folderId) {
@@ -685,6 +727,13 @@ class MarkdownMirror {
         fs.lstatSync(this._absolutePath(desiredRelPath), { throwIfNoEntry: false })
       )
         return false;
+      // Never into itself or one of its subfolders' directories, however this disk
+      // spells them: a destination whose existing ancestor is the source stays put.
+      for (let depth = 1; depth < location.segments.length; depth++) {
+        const ancestor = this._resolveFolderPath({ segments: location.segments.slice(0, depth) });
+        if (!ancestor) break;
+        if (this._isSameFile(ancestor, oldPath)) return false;
+      }
       const parent = this._resolveFolderPath(
         { segments: location.segments.slice(0, -1) },
         { create: true }
@@ -694,6 +743,9 @@ class MarkdownMirror {
       // Resolving the parent can recase an ancestor and rebase its ledger rows.
       oldPath = this._resolveExistingFolderPath(oldPath);
       oldRelPath = this._relPath(oldPath);
+      const fromOld = path.relative(oldPath, newPath);
+      if (fromOld !== ".." && !fromOld.startsWith(`..${path.sep}`) && !path.isAbsolute(fromOld))
+        return false;
       const entries = this.recordedFiles().filter(
         (entry) => entry.relPath === oldRelPath || entry.relPath.startsWith(`${oldRelPath}/`)
       );
@@ -808,7 +860,12 @@ class MarkdownMirror {
     );
     for (const dirPath of vacated) {
       let relPath = this._relPath(dirPath);
-      while (relPath && !relPath.startsWith("..") && !keepRelPaths.has(relPath)) {
+      while (
+        relPath &&
+        relPath !== ".." &&
+        !relPath.startsWith("../") &&
+        !keepRelPaths.has(relPath)
+      ) {
         try {
           const resolved = this._resolveExistingFolderPath(this._absolutePath(relPath));
           if (keepRelPaths.has(this._relPath(resolved)) || !this._removeDirIfEmpty(resolved)) break;
@@ -905,6 +962,30 @@ class MarkdownMirror {
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
     }
+  }
+
+  // Removes only pristine mirrored files and vacated mirror directories inside
+  // a user-chosen folder, leaving user files, edited notes, and symlinks alone.
+  // Returns false, removing nothing, when a symlink now leads basePath elsewhere.
+  removeMirroredFiles(basePath, entries) {
+    if (fs.realpathSync(basePath) !== basePath) return false;
+    const mirror = new MarkdownMirror();
+    mirror._baseRealPath = fs.realpathSync.native(basePath);
+    let failure = null;
+    for (const entry of entries) {
+      try {
+        const filePath = mirror._absolutePath(entry.relPath);
+        if (entry.kind === "dir") mirror._vacatedDirs.add(filePath);
+        else if (mirror._isPristine(entry, { throwIfUnreadable: true })) {
+          mirror._removeFile(filePath);
+        }
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    mirror.removeVacatedDirs();
+    if (failure) throw failure;
+    return true;
   }
 
   // An id alone is common in a user's vault. Require the old mirror's metadata,

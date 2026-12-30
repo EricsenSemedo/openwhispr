@@ -1,4 +1,5 @@
 const test = require("node:test");
+const { registerUiTranslationBundles } = require("../lib/uiTranslationFixtures");
 const assert = require("node:assert/strict");
 const { createRendererServer, installBrowserGlobals } = require("../lib/rendererTestHarness");
 
@@ -16,6 +17,7 @@ test("reasoning policy asserts throw messages localized to the active UI languag
   );
   const { usePolicyStore } = await vite.ssrLoadModule("/stores/policyStore.ts");
   const { default: i18n } = await vite.ssrLoadModule("/i18n.ts");
+  registerUiTranslationBundles(i18n, ["es"]);
 
   usePolicyStore.setState({
     status: "managed",
@@ -158,6 +160,37 @@ test("one-shot reasoning aborts revoked requests and discards an ignored late re
     })
   );
   assert.equal(signal.aborted, true);
+});
+
+test("a Cloud request a policy change ends reports the policy, not a cancellation", async (t) => {
+  let revoke;
+  const cancelled = [];
+  installBrowserGlobals(t, {
+    window: {
+      electronAPI: {
+        cloudReason: async () => {
+          revoke();
+          return { success: false, error: "Cancelled", code: "REASON_CANCELLED" };
+        },
+        cancelCloudReason: (requestId) => cancelled.push(requestId),
+      },
+    },
+  });
+  const vite = await createRendererServer(t);
+  const { usePolicyStore } = await vite.ssrLoadModule("/stores/policyStore.ts");
+  usePolicyStore.setState({ status: "unmanaged", policy: null, appVersion: "1.11.1" });
+  revoke = () => {
+    const policy = require("../../src/helpers/managedDevicePolicy").defaultDevicePolicy();
+    policy.llm.allowedModes = ["local"];
+    usePolicyStore.setState({ status: "managed", policy });
+  };
+  const { default: service } = await vite.ssrLoadModule("/services/ReasoningService.ts");
+  t.after(() => service.destroy());
+  await assert.rejects(
+    service.processText("private", "", null, { provider: "openwhispr", systemPrompt: "Answer" }),
+    { message: enTranslations.common.policyAiProcessingRestricted }
+  );
+  assert.equal(cancelled.length, 1);
 });
 
 test("raw chat streaming cannot transmit after its provider is revoked during key loading", async (t) => {

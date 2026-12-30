@@ -321,9 +321,12 @@ test("Backup off leaves ordinary Private content local and does not recover pers
   const { device, cloud } = ctx;
   storage.setItem("cloudBackupEnabled", "false");
   const note = device.db.saveNote("Local only", "Local content").note;
+  device.db.updateNote(note.id, { content: "Local edit" });
+  await device.service.pushEntity("note", note.id);
   cloud.seedNote({ client_note_id: "retained-note", content: "Cloud copy" });
   await device.service.syncAll(true);
   assert.equal(device.db.getNote(note.id).cloud_id, null);
+  assert.equal(device.db.getNote(note.id).content, "Local edit");
   assert.equal(device.db.getNoteByClientId("retained-note"), null);
   assert.equal(cloud.logFor("/api/notes/batch-create").length, 0);
   assert.equal(cloud.logFor("/api/me/private-notes/on-device").length, 0);
@@ -851,7 +854,11 @@ test("a stale first-upgrade profile respects an explicit newer move to the defau
 });
 
 test("a lost workspace restores into default without merging distinct cloud folders", async (t) => {
-  const ctx = await setup(t, { privateWorkspacePlacement: true, workspaces: [DEFAULT_WORKSPACE] });
+  const ctx = await setup(t, {
+    privateWorkspacePlacement: true,
+    folderPlacement: true,
+    workspaces: [DEFAULT_WORKSPACE],
+  });
   if (!ctx) return;
   const { device, cloud } = ctx;
   showWorkspaceList(t, device, [DEFAULT_WORKSPACE]);
@@ -865,12 +872,16 @@ test("a lost workspace restores into default without merging distinct cloud fold
     name: "Notes",
     private_workspace_id: "workspace-lost",
   });
-  cloud.seedNote({
+  const remote = cloud.seedNote({
     client_note_id: "orphan-note",
     content: "Owned content",
     folder_id: orphan.id,
     private_workspace_id: "workspace-lost",
+    updated_at: "2026-01-01T00:00:00.000Z",
   });
+  await device.service.syncAll(true);
+  // Re-read the moved note even when its SQLite timestamp falls before the pull cursor.
+  storage.removeItem("lastSyncedAt.notes");
   await device.service.syncAll(true);
   const restored = device.db.getNoteByClientId("orphan-note");
   const folders = device.db.getFolders(device.db.getDefaultPrivateSpaceId());
@@ -882,6 +893,8 @@ test("a lost workspace restores into default without merging distinct cloud fold
   assert.notEqual(restoredFolder.name, "Notes");
   assert.equal(restored.folder_id, restoredFolder.id);
   assert.equal(cloud.folder(orphan.id).private_workspace_id, "workspace-default");
+  assert.equal(cloud.note(remote.id).private_workspace_id, "workspace-default");
+  assert.equal(cloud.note(remote.id).folder_id, orphan.id);
 });
 
 test("a pulled note in a workspace newer than this window's list keeps its placement", async (t) => {

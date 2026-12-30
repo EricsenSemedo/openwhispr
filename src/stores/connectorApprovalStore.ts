@@ -1,15 +1,22 @@
 import { create } from "zustand";
+import { distinctRecipients } from "../helpers/connectors/emailCompose";
 import type { ToolExecutionContext } from "../services/tools/ToolRegistry";
 import type {
   ApprovalEdits,
   ApprovalOutcome,
   ConnectorCommitResult,
+  ConnectorDestination,
   ConnectorEdits,
   ConnectorPrepareResult,
   ConnectorPreview,
 } from "../types/connectors";
 import type { ConnectionTarget } from "../types/agentInteractions";
 import { isConnectorReady, useConnectorStatusStore } from "./connectorStatusStore";
+import {
+  singleLine,
+  singleLineOutgoingText,
+  withoutHiddenCharacters,
+} from "../helpers/connectors/outgoingText";
 
 export const APPROVAL_TTL_MS = 10 * 60 * 1000;
 
@@ -24,6 +31,8 @@ export interface ApprovalDraft {
   body: string;
   /** A fields preview's fields (an email's to, cc, subject, body); Send commits these. */
   fields?: DraftFields;
+  /** The channel picked on a card that offers the choice (Slack); unset is as prepared. */
+  channel?: ConnectorDestination;
 }
 
 export interface ApprovalEntry {
@@ -139,7 +148,11 @@ function mergeFields(current: DraftFields, patch: Partial<DraftFields>): DraftFi
   for (const [name, value] of Object.entries(patch)) {
     if (value === undefined || !Object.hasOwn(current, name)) continue;
     if (Array.isArray(value) !== Array.isArray(current[name])) continue;
-    next[name] = Array.isArray(value) ? [...value] : value;
+    // Only message fields are normalized. Salesforce's valueN fields
+    // are CRM data, so editing one must preserve its other characters.
+    if (Array.isArray(value)) next[name] = [...value];
+    else if (name === "title" || name === "subject") next[name] = singleLineOutgoingText(value);
+    else next[name] = name === "body" ? withoutHiddenCharacters(value) : value;
   }
   return next;
 }
@@ -274,7 +287,12 @@ export function requestApproval(
 
 export function updateApprovalDraft(
   key: string,
-  patch: { title?: string; body?: string; fields?: Partial<DraftFields> }
+  patch: {
+    title?: string;
+    body?: string;
+    fields?: Partial<DraftFields>;
+    channel?: ConnectorDestination;
+  }
 ): void {
   const entry = entryFor(key);
   if (!entry || (entry.state !== "pending" && !entry.awaitingRetry)) return;
@@ -282,12 +300,20 @@ export function updateApprovalDraft(
   patchEntry(key, {
     draft: {
       ...entry.draft,
-      ...(patch.body !== undefined ? { body: patch.body } : {}),
+      ...(patch.body !== undefined
+        ? {
+            body:
+              entry.connectorId === "salesforce" ? patch.body : withoutHiddenCharacters(patch.body),
+          }
+        : {}),
       ...(patch.title !== undefined && entry.preview.title !== undefined
-        ? { title: patch.title }
+        ? { title: singleLine(patch.title) }
         : {}),
       ...(patch.fields !== undefined && fields !== undefined
         ? { fields: mergeFields(fields, patch.fields) }
+        : {}),
+      ...(patch.channel !== undefined && entry.preview.channel !== undefined
+        ? { channel: patch.channel }
         : {}),
     },
   });
@@ -511,14 +537,28 @@ async function rebind(key: string): Promise<void> {
     entry.preview.accountLabel !== prepared.preview.accountLabel ||
     entry.preview.workspaceLabel !== prepared.preview.workspaceLabel ||
     entry.preview.destinationLabel !== prepared.preview.destinationLabel;
-  // Prepared again: an earlier failure is no longer what the card stands for.
+  // Prepared again: an earlier failure and any previously picked channel belong to the old action.
   pending.failure = undefined;
-  patchEntry(key, { actionId: prepared.actionId, preview: prepared.preview });
+  const draft = entry.draft.channel ? { ...entry.draft, channel: undefined } : entry.draft;
+  patchEntry(key, { actionId: prepared.actionId, preview: prepared.preview, draft });
   // Display labels cannot prove that a new action has the same sender or destination.
   waitForUserAgain(key, {
     state: "pending",
     ...(identityChanged ? { notice: "identity_changed" } : {}),
   });
+}
+
+// Keep separators and trailing spaces while typing. Finalize the same
+// fields as main for button and voice approval, the receipt and retry.
+function draftForSend({ preview, draft }: ApprovalEntry): ApprovalDraft {
+  const { fields } = draft;
+  if (preview.verbKey === "issue" && typeof fields?.title === "string") {
+    return { ...draft, fields: { ...fields, title: fields.title.trim() } };
+  }
+  if (preview.verbKey === "email" && Array.isArray(fields?.to) && Array.isArray(fields.cc)) {
+    return { ...draft, fields: { ...fields, ...distinctRecipients(fields.to, fields.cc) } };
+  }
+  return draft;
 }
 
 // Commits what the card holds and settles the card on the outcome. A send that
@@ -527,16 +567,22 @@ async function rebind(key: string): Promise<void> {
 async function commitDraft(key: string): Promise<void> {
   const entry = entryFor(key);
   if (!entry) return;
-  const { title, body, fields } = entry.draft;
-  // A fields card commits its fields; main keeps only those the action declares.
+  const draft = draftForSend(entry);
+  const { title, body, fields, channel } = draft;
+  // A fields card commits its fields; main keeps only those the action
+  // declares, and checks a picked channel again for the bound login.
   const edits: ConnectorEdits = fields
     ? copyFields(fields)
-    : { ...(title !== undefined ? { title } : {}), body };
+    : {
+        ...(title !== undefined ? { title } : {}),
+        body,
+        ...(channel && entry.preview.channel !== undefined ? { channel: channel.id } : {}),
+      };
   // The expiry timer and abort listener stay armed while sending. They only
   // withdraw a card waiting on the user, and a Send that comes back without
   // sending returns the card to that; settle() disarms them for every final
   // outcome.
-  patchEntry(key, { state: "committing", notice: undefined });
+  patchEntry(key, { state: "committing", notice: undefined, draft });
 
   let raw: unknown;
   try {
@@ -560,16 +606,20 @@ async function commitDraft(key: string): Promise<void> {
     return;
   }
 
-  const userEdits = userEditsOf(entry);
+  const userEdits = userEditsOf({ ...entry, draft });
   // Where it went, when that isn't where the first prepare said: as main
-  // reports it, or as the card showed it after a reconnect prepared it again.
+  // reports it, or else as the card showed it (a channel picked on it, or a
+  // reconnect that prepared it again), including unknown outcomes so the user
+  // knows which destination to check.
+  const shownDestination =
+    channel && entry.preview.channel !== undefined ? channel.label : entry.preview.destinationLabel;
   const reported =
     (result.state === "sent" || result.state === "unknown") &&
     typeof result.destinationLabel === "string" &&
     result.destinationLabel !== ""
       ? result.destinationLabel
-      : entry.preview.destinationLabel !== resolutions.get(key)?.preparedDestination
-        ? entry.preview.destinationLabel
+      : shownDestination !== resolutions.get(key)?.preparedDestination
+        ? shownDestination
         : undefined;
   const destination = reported ? { destinationLabel: reported } : {};
   // What a sent commit reports about the send: what it created ("ENG-124"),

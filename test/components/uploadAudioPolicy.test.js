@@ -20,9 +20,15 @@ const source = ts.createSourceFile(
 let transcribe;
 let policyChanged;
 let activeModelLabel;
+let generateUploadTitle;
 function visit(node) {
   if (ts.isVariableDeclaration(node) && node.name.getText(source) === "getActiveModelLabel") {
     activeModelLabel = ts.transpileModule(`(${node.initializer.getText(source)})`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+  }
+  if (ts.isVariableDeclaration(node) && node.name.getText(source) === "generateTitle") {
+    generateUploadTitle = ts.transpileModule(`(${node.initializer.getText(source)})`, {
       compilerOptions: { target: ts.ScriptTarget.ES2022 },
     }).outputText;
   }
@@ -41,6 +47,13 @@ const callbacks = ts.transpileModule(
   `({ transcribe: ${transcribe}, policyChanged: ${policyChanged} })`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
 ).outputText;
+
+const UPLOAD_CANCELLED_CODES = new Set([
+  "UPLOAD_CANCELLED",
+  "AUDIO_OPERATION_CANCELLED",
+  "AUTH_CONTEXT_CHANGED",
+  "TRANSCRIPTION_CANCELLED",
+]);
 
 for (const phase of ["title", "save"]) {
   test(`upload revocation during ${phase} processing exits progress and suppresses late completion`, async () => {
@@ -64,7 +77,10 @@ for (const phase of ["title", "save"]) {
       getSettings: () => ({}),
       downloadedTempPath: null,
       runIdRef: { current: 0 },
+      captureInferenceOwner: () => () => true,
       activeRequestIdRef,
+      subscribeAccountLeft: () => () => {},
+      UPLOAD_CANCELLED_CODES,
       singleDownloadIdRef: { current: null },
       crypto: { randomUUID: () => "upload-request" },
       setState: (state) => states.push(state),
@@ -126,6 +142,74 @@ for (const phase of ["title", "save"]) {
   });
 }
 
+test("switching workspaces mid-upload skips AI title generation and uses fallback", async () => {
+  let ownerCurrent = true;
+  let titleCalls = 0;
+  const saved = [];
+  const noop = () => {};
+  const context = {
+    file: { path: "/tmp/audio.wav", name: "audio.wav", fromUrl: false },
+    batch: { isProcessing: false },
+    usePolicyStore: { getState: () => ({ allowed: true }) },
+    isAudioFeatureAllowed: () => true,
+    isManagedTranscriptionActive: () => false,
+    isTranscriptionContextAllowed: () => true,
+    getSettings: () => ({}),
+    downloadedTempPath: null,
+    runIdRef: { current: 0 },
+    captureInferenceOwner: (scope) => {
+      assert.equal(scope, "noteFormatting");
+      return () => ownerCurrent;
+    },
+    activeRequestIdRef: { current: null },
+    subscribeAccountLeft: () => () => {},
+    noteSpaceIdRef: { current: null },
+    singleDownloadIdRef: { current: null },
+    crypto: { randomUUID: () => "upload-request" },
+    setState: noop,
+    setError: noop,
+    setProgress: noop,
+    setChunkProgress: noop,
+    setDiarizationWarning: noop,
+    setResult: noop,
+    setPartialWarning: noop,
+    setNoteId: noop,
+    setDownloadedTempPath: noop,
+    selectedFolderId: "",
+    isOpenWhisprCloud: false,
+    managedActive: false,
+    uploadInPieces: false,
+    isLargeFile: false,
+    progressRef: { current: null },
+    progressCleanupRef: { current: null },
+    setInterval: () => 1,
+    clearInterval: noop,
+    buildDiarizationSettings: async () => ({ enabled: false }),
+    buildTranscriptionConfig: () => ({}),
+    transcribeFileWithSpeakers: async () => {
+      ownerCurrent = false;
+      return { success: true, text: "Workspace A transcript" };
+    },
+    generateTitle: async () => {
+      titleCalls += 1;
+      return "Leaked title";
+    },
+    uploadTitleFallback: () => "Fallback title",
+    saveUploadNote: async (note) => {
+      saved.push(note);
+      return { success: true, note: { id: 1 } };
+    },
+    onNoteCreated: noop,
+    transcriptionErrorKey: () => undefined,
+    window: { electronAPI: {} },
+    t: (key) => key,
+  };
+  await vm.runInNewContext(callbacks, context).transcribe();
+  assert.equal(titleCalls, 0);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].title, "Fallback title");
+});
+
 test("main policy refusals appear in Spanish upload errors", async (t) => {
   const previousLanguage = i18nMain.language;
   changeLanguage("es");
@@ -151,7 +235,11 @@ test("main policy refusals appear in Spanish upload errors", async (t) => {
       getSettings: () => ({}),
       downloadedTempPath: null,
       runIdRef: { current: 0 },
+      mountedRef: { current: true },
+      captureInferenceOwner: () => () => true,
       activeRequestIdRef: { current: null },
+      subscribeAccountLeft: () => () => {},
+      UPLOAD_CANCELLED_CODES,
       crypto: { randomUUID: () => "upload-request" },
       setState: (state) => states.push(state),
       setError: (error) => errors.push(error),
@@ -168,6 +256,7 @@ test("main policy refusals appear in Spanish upload errors", async (t) => {
       buildDiarizationSettings: async () => ({ enabled: false }),
       buildTranscriptionConfig: () => ({}),
       transcribeFileWithSpeakers: async () => audioFeatureFailure(snapshot, "upload"),
+      window: { electronAPI: {} },
       transcriptionErrorKey: () => undefined,
       t: (key) => key,
     };
@@ -273,4 +362,46 @@ test("the upload label never names a model the policy won't run", () => {
   );
   assert.equal(label(null, { whisperModel: "small" }), "Whisper · small");
   assert.equal(label(null), "Whisper · base", "a guest's blank still means the engine default");
+});
+
+test("upload title generation uses the noteFormatting route and skips text-edit cleanup models", async () => {
+  const { selectResolvedNoteFormatting } = await import("../../src/stores/settingsStore.ts");
+  const resolvedWithTextEditCleanup = selectResolvedNoteFormatting({
+    enterpriseSetupMode: "manual",
+    noteFormattingMode: "local",
+    noteFormattingProvider: "",
+    noteFormattingModel: "",
+    cleanupMode: "local",
+    cleanupProvider: "local",
+    cleanupModel: "openwhispr-text-edit-2b-v1-q4_k_m",
+  });
+  assert.equal(resolvedWithTextEditCleanup.model, "");
+
+  const calls = [];
+  const run = (noteFormatting) =>
+    vm.runInNewContext(generateUploadTitle, {
+      getSettings: () => ({ autoGenerateNoteTitle: true }),
+      noteFormatting,
+      generateNoteTitle: async (text, model, config) => {
+        calls.push({ text, model, config });
+        return "Generated";
+      },
+    });
+
+  assert.equal(
+    await run({ isCloudMode: false, modelId: resolvedWithTextEditCleanup.model })(
+      "Transcript",
+      "req-1"
+    ),
+    ""
+  );
+  assert.equal(calls.length, 0);
+
+  assert.equal(
+    await run({ isCloudMode: false, modelId: "qwen3-4b-q4_k_m" })("Transcript", "req-2"),
+    "Generated"
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { text: "Transcript", model: "qwen3-4b-q4_k_m", config: { requestId: "req-2" } },
+  ]);
 });

@@ -2,12 +2,16 @@ const { screen } = require("electron");
 const { WindowPositionUtil } = require("./windowConfig");
 const { plasmaWorkAreas } = require("./plasmaWorkAreas");
 const debugLogger = require("./debugLogger");
+const { i18nMain } = require("./i18nMain");
 
 class DragManager {
-  constructor({ constrainBounds = null } = {}) {
+  constructor({ constrainBounds = null, startThresholdPx = 0 } = {}) {
     this.constrainBounds = constrainBounds;
+    this.startThresholdPx = startThresholdPx;
     this.isDragging = false;
     this.dragOffset = { x: 0, y: 0 };
+    this.startCursorPos = null;
+    this.hasExceededThreshold = false;
     this.mouseTrackingInterval = null;
     this.targetWindow = null;
     this.activeWindow = null;
@@ -17,45 +21,49 @@ class DragManager {
     this.targetWindow = window;
   }
 
+  _resetDragState() {
+    this.isDragging = false;
+    this.activeWindow = null;
+    this.startCursorPos = null;
+    this.hasExceededThreshold = false;
+  }
+
   /** Drags the configured target window by default; a caller that owns a
    *  different frameless window (the control panel's manual titlebar) passes
    *  it explicitly for the duration of one drag. */
   async startWindowDrag(windowOverride = null) {
     const win = windowOverride || this.targetWindow;
     if (!win || win.isDestroyed()) {
-      return { success: false, message: "Window not available" };
+      return { success: false, message: i18nMain.t("window.unavailable") };
     }
 
     try {
       this.isDragging = true;
       this.activeWindow = win;
 
-      // Get current cursor position
       const cursorPos = screen.getCursorScreenPoint();
       const windowPos = win.getPosition();
 
-      // Calculate offset from cursor to window position
+      this.startCursorPos = { x: cursorPos.x, y: cursorPos.y };
+      this.hasExceededThreshold = Boolean(windowOverride) || !(this.startThresholdPx > 0);
       this.dragOffset = {
         x: cursorPos.x - windowPos[0],
         y: cursorPos.y - windowPos[1],
       };
 
-      // Start tracking mouse movements
       this.setupMouseTracking();
-
       debugLogger.info("Window drag started", undefined, "window-drag");
       return { success: true };
     } catch (error) {
       console.error("Failed to start window drag:", error);
-      this.isDragging = false;
+      this._resetDragState();
       return { success: false, message: error.message };
     }
   }
 
   async stopWindowDrag() {
     try {
-      this.isDragging = false;
-      this.activeWindow = null;
+      this._resetDragState();
       this.stopMouseTracking();
       debugLogger.info("Window drag stopped", undefined, "window-drag");
       return { success: true };
@@ -80,6 +88,16 @@ class DragManager {
   updateWindowPosition() {
     try {
       const cursorPos = screen.getCursorScreenPoint();
+      if (!this.hasExceededThreshold && this.startCursorPos) {
+        const distance = Math.hypot(
+          cursorPos.x - this.startCursorPos.x,
+          cursorPos.y - this.startCursorPos.y
+        );
+        if (distance <= this.startThresholdPx) {
+          return;
+        }
+        this.hasExceededThreshold = true;
+      }
       const { width, height } = this.activeWindow.getBounds();
       const x = cursorPos.x - this.dragOffset.x;
       const y = cursorPos.y - this.dragOffset.y;

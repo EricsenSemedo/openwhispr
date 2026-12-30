@@ -412,10 +412,11 @@ test("the default workspace is listed first and chosen when nothing is saved", a
 });
 
 test("ensureDefaultWorkspace posts the localized name once and refreshes", async (t) => {
-  const { useWorkspaceStore, ensureDefaultWorkspace } = await loadPrivateNotesStore(t, {
-    list: async () => [TEAM],
+  // In no workspace yet: the server makes their default.
+  const { useWorkspaceStore, ensureDefaultWorkspace, vite } = await loadPrivateNotesStore(t, {
+    list: async () => [],
     ensureDefault: async () => {
-      globalThis.__ws.list = async () => [TEAM, OWN];
+      globalThis.__ws.list = async () => [OWN];
       return OWN;
     },
   });
@@ -429,6 +430,8 @@ test("ensureDefaultWorkspace posts the localized name once and refreshes", async
   const t9n = i18n.t.bind(i18n);
   await useWorkspaceStore.getState().refresh();
   assert.equal(useWorkspaceStore.getState().defaultWorkspaceId, null);
+  const cache = await vite.ssrLoadModule("/lib/insightsCache.ts");
+  cache.cacheLeaderboardAccess("acct-1", { scopes: [] });
 
   await Promise.all([
     ensureDefaultWorkspace(defaultWorkspaceName("Ada", t9n)),
@@ -440,6 +443,7 @@ test("ensureDefaultWorkspace posts the localized name once and refreshes", async
   assert.equal(globalThis.__ws.listCalls, 2);
   assert.equal(useWorkspaceStore.getState().defaultWorkspaceId, "own");
   assert.equal(useWorkspaceStore.getState().workspaces[0].id, "own");
+  assert.equal(cache.readCachedLeaderboardAccess("acct-1"), null, "a new default is a new board");
 
   // Each account session asks once.
   useWorkspaceStore.getState().resetForAccountChange();
@@ -560,7 +564,7 @@ test("a list cached for another account relocates nothing", async (t) => {
 });
 
 test("a successful list missing a workspace relocates its Private to the default", async (t) => {
-  const { useWorkspaceStore, calls } = await loadPrivateNotesStore(t, {
+  const { useWorkspaceStore, calls, vite } = await loadPrivateNotesStore(t, {
     list: async () => [TEAM, OWN],
     storage: {
       activeWorkspaceId: "lost",
@@ -572,6 +576,8 @@ test("a successful list missing a workspace relocates its Private to the default
       }),
     },
   });
+  const cache = await vite.ssrLoadModule("/lib/insightsCache.ts");
+  cache.cacheLeaderboardAccess("acct-1", { scopes: [] });
 
   await useWorkspaceStore.getState().refresh();
 
@@ -586,6 +592,7 @@ test("a successful list missing a workspace relocates its Private to the default
     { activeWorkspaceId: "own", defaultWorkspaceId: "own", accountId: "acct-1" },
   ]);
   assert.equal(useWorkspaceStore.getState().activeWorkspaceId, "own");
+  assert.equal(cache.readCachedLeaderboardAccess("acct-1"), null, "the lost board is dropped");
 });
 
 for (const [windowName, search] of [
@@ -794,17 +801,17 @@ test("the default's own Private is never relocated by the row check", async (t) 
   assert.deepEqual(relocationsOf(calls), []);
 });
 
-test("the row check waits until the default workspace is known", async (t) => {
+test("with no default of their own, the row check relocates into the workspace they're in", async (t) => {
   const { useWorkspaceStore, calls } = await loadPrivateNotesStore(t, {
-    // No is_default and no Enterprise workspace yet: the default isn't made.
+    // No is_default and no Enterprise workspace: the server makes no default for a member.
     list: async () => [TEAM],
     spaces: [privateRow(3, "team"), privateRow(4, "lost")],
   });
 
   await useWorkspaceStore.getState().refresh();
 
-  assert.equal(useWorkspaceStore.getState().defaultWorkspaceId, null);
-  assert.deepEqual(relocationsOf(calls), []);
+  assert.equal(useWorkspaceStore.getState().defaultWorkspaceId, "team");
+  assert.deepEqual(relocationsOf(calls), [["relocate", "lost", null, "acct-1"]]);
 });
 
 test("the bridge sends the scope on startup and on every switch", async (t) => {
@@ -855,6 +862,32 @@ test("the bridge sends the scope on startup and on every switch", async (t) => {
   assert.deepEqual(calls, [
     ["scope", { activeWorkspaceId: null, defaultWorkspaceId: null, accountId: null }],
   ]);
+});
+
+test("the bridge has usage read again each time main takes another active workspace", async (t) => {
+  const { useWorkspaceStore, vite } = await loadPrivateNotesStore(t, {
+    list: async () => [TEAM, OWN],
+  });
+  const usageReads = [];
+  globalThis.window.dispatchEvent = (event) => usageReads.push(event.type);
+  const { startWorkspaceScopeBridge } = await vite.ssrLoadModule("/stores/workspaceScopeBridge.ts");
+  t.after(startWorkspaceScopeBridge());
+  await flush();
+  // The first scope main takes may not be the one usage was read in.
+  assert.deepEqual(usageReads, ["usage-changed"]);
+
+  await useWorkspaceStore.getState().refresh();
+  await flush();
+  assert.deepEqual(usageReads, ["usage-changed", "usage-changed"]);
+
+  // Sending the same workspace again (a bind, a token rotation) reads nothing more.
+  await useWorkspaceStore.getState().refresh({ fresh: true });
+  await flush();
+  assert.equal(usageReads.length, 2);
+
+  useWorkspaceStore.getState().setActiveWorkspaceId("team");
+  await flush();
+  assert.equal(usageReads.length, 3);
 });
 
 test("the bridge leaves the sign-in claim to main", async (t) => {
@@ -1195,10 +1228,10 @@ test("main hears the default's scope once a first sign-in's pick yields to it", 
   t.after(startWorkspaceScopeBridge());
   await useWorkspaceStore.getState().refresh();
   await flush();
-  // Provisional: main hears no active workspace, so nothing is filed as the team's for good.
+  // Provisional, and the workspace they're in stands in as the default, so main hears it.
   assert.deepEqual(calls.filter(([name]) => name === "scope").at(-1), [
     "scope",
-    { activeWorkspaceId: null, defaultWorkspaceId: null, accountId: "acct-1" },
+    { activeWorkspaceId: "team", defaultWorkspaceId: "team", accountId: "acct-1" },
   ]);
 
   calls.length = 0;
@@ -1321,10 +1354,11 @@ test("an account change forgets who picked the active workspace", async (t) => {
 
 // D46 M3: while the pick is provisional main hears no active workspace, so an unattended note goes
 // to the pending Private the bind folds into the default, and no team scope is saved for launch.
-test("main files unattended notes into the default while the pick is provisional", async (t) => {
+// A real database behind main's scope and bind, recording each scope main is told.
+async function dbBackedPrivateNotes(t, list) {
   const { createDb } = require("../helpers/harness/db.js");
   const db = createDb(t);
-  if (!db) return;
+  if (!db) return null;
   db.setActiveAccountId("acct-1");
   const scopes = [];
   const main = {
@@ -1340,25 +1374,34 @@ test("main files unattended notes into the default while the pick is provisional
     },
     getSpaces: async () => db.getSpaces(),
   };
-  const { useWorkspaceStore, ensureDefaultWorkspace, vite } = await loadPrivateNotesStore(t, {
-    list: async () => [TEAM],
-    main,
-  });
-  const { startWorkspaceScopeBridge } = await vite.ssrLoadModule("/stores/workspaceScopeBridge.ts");
+  const loaded = await loadPrivateNotesStore(t, { list, main });
+  const { startWorkspaceScopeBridge } = await loaded.vite.ssrLoadModule(
+    "/stores/workspaceScopeBridge.ts"
+  );
   t.after(startWorkspaceScopeBridge());
-  await useWorkspaceStore.getState().refresh();
+  await loaded.useWorkspaceStore.getState().refresh();
   await flush();
+  return { ...loaded, db, scopes };
+}
 
-  assert.equal(useWorkspaceStore.getState().activeWorkspaceId, "team");
-  assert.deepEqual(scopes.at(-1), { activeWorkspaceId: null, defaultWorkspaceId: null });
+test("main files unattended notes into the pending row until a default exists", async (t) => {
+  const run = await dbBackedPrivateNotes(t, async () => []);
+  if (!run) return;
+  const { db, scopes, useWorkspaceStore, ensureDefaultWorkspace } = run;
+
+  assert.equal(useWorkspaceStore.getState().activeWorkspaceId, null);
+  assert.deepEqual(scopes.at(-1) ?? { activeWorkspaceId: null, defaultWorkspaceId: null }, {
+    activeWorkspaceId: null,
+    defaultWorkspaceId: null,
+  });
   // A meeting prompt, the CLI or an upload: a note saved with no space.
   const note = db.saveNote("Tray meeting", "").note;
   const pending = (await db.getSpaces()).find((space) => space.id === note.space_id);
   assert.equal(pending.kind, "private");
-  assert.equal(pending.workspace_id, null, "the pending row, not the team's Private");
+  assert.equal(pending.workspace_id, null, "the pending row");
 
   globalThis.__ws.ensureDefault = async () => {
-    globalThis.__ws.list = async () => [TEAM, OWN];
+    globalThis.__ws.list = async () => [OWN];
     return OWN;
   };
   await ensureDefaultWorkspace("Ada's workspace");
@@ -1366,6 +1409,19 @@ test("main files unattended notes into the default while the pick is provisional
 
   assert.deepEqual(scopes.at(-1), { activeWorkspaceId: "own", defaultWorkspaceId: "own" });
   assert.equal(db.getNote(note.id).space_id, db.getPrivateSpaceId("own"), "bound into the default");
+});
+
+// The server makes no default for someone already in a workspace, so that workspace stands in
+// and is the default main hears, provisional pick or not.
+test("main files unattended notes into the Private of the team that stands in", async (t) => {
+  const run = await dbBackedPrivateNotes(t, async () => [TEAM]);
+  if (!run) return;
+  const { db, scopes, useWorkspaceStore } = run;
+
+  assert.equal(useWorkspaceStore.getState().activeWorkspaceId, "team");
+  assert.deepEqual(scopes.at(-1), { activeWorkspaceId: "team", defaultWorkspaceId: "team" });
+  const note = db.saveNote("Tray meeting", "").note;
+  assert.equal(note.space_id, db.getPrivateSpaceId("team"));
 });
 
 test("the user adopting a provisional pick tells main", async (t) => {
@@ -1383,8 +1439,30 @@ test("the user adopting a provisional pick tells main", async (t) => {
   assert.equal(storage.getItem(SOURCE_KEY), "user");
   assert.deepEqual(calls.filter(([name]) => name === "scope").at(-1), [
     "scope",
-    { activeWorkspaceId: "team", defaultWorkspaceId: null, accountId: "acct-1" },
+    { activeWorkspaceId: "team", defaultWorkspaceId: "team", accountId: "acct-1" },
   ]);
+});
+
+// Someone already in another's workspace gets no default of their own (workspace_member): that
+// workspace stands in, as an Enterprise one does, and their Private binds there.
+test("a workspace_member answer leaves the workspace they're in as default", async (t) => {
+  const { useWorkspaceStore, ensureDefaultWorkspace, vite, calls } = await loadPrivateNotesStore(
+    t,
+    { list: async () => [TEAM], ensureDefault: async () => null }
+  );
+  const { startWorkspaceScopeBridge } = await vite.ssrLoadModule("/stores/workspaceScopeBridge.ts");
+  t.after(startWorkspaceScopeBridge());
+  await useWorkspaceStore.getState().refresh();
+  await ensureDefaultWorkspace("Ada's workspace");
+  await flush();
+
+  assert.equal(globalThis.__ws.listCalls, 1);
+  assert.equal(useWorkspaceStore.getState().defaultWorkspaceId, "team");
+  assert.deepEqual(calls.filter(([name]) => name === "scope").at(-1), [
+    "scope",
+    { activeWorkspaceId: "team", defaultWorkspaceId: "team", accountId: "acct-1" },
+  ]);
+  assert.ok(calls.some((call) => call[0] === "bind" && call[1] === "team"));
 });
 
 // An Enterprise member's list never holds a default of their own, so their pick stays provisional;
@@ -1568,4 +1646,38 @@ test("opening work adopts a sourceless choice even before its first list", async
   await useWorkspaceStore.getState().refresh();
   assert.equal(useWorkspaceStore.getState().activeWorkspaceId, "team");
   assert.equal(storage.getItem(SOURCE_KEY), "user");
+});
+
+test("creating a workspace drops the kept leaderboards and tells mounted views", async (t) => {
+  installBrowserGlobals(t, { window: { location: CONTROL_PANEL_LOCATION } });
+  const vite = await createRendererServer(t, {
+    cachePrefix: "openwhispr-workspace-store-create-",
+    mockModules: {
+      "/services/WorkspacesService": `
+        export const WorkspacesService = {
+          list: async () => [],
+          create: async (name) => ({ id: "created", name, plan: "free", status: "active" }),
+        };
+      `,
+      "/policyStore": `
+        export const usePolicyStore = {
+          getState: () => ({ accountId: null, authGeneration: null }),
+        };
+      `,
+      "/enterpriseIdentityStore": `
+        export const useEnterpriseIdentityStore = { getState: () => ({ clear() {} }) };
+      `,
+    },
+  });
+  const { useWorkspaceStore } = await vite.ssrLoadModule("/stores/workspaceStore.ts");
+  const cache = await vite.ssrLoadModule("/lib/insightsCache.ts");
+  cache.cacheLeaderboardAccess("acct-1", { scopes: [] });
+  const invalidations = [];
+  t.after(cache.subscribeToInsightsCacheInvalidation((scope) => invalidations.push(scope)));
+
+  await useWorkspaceStore.getState().createWorkspace("Acme");
+
+  assert.equal(cache.readCachedLeaderboardAccess("acct-1"), null, "a new workspace is a new board");
+  // The leaderboard's create flow relies on this to re-read access.
+  assert.deepEqual(invalidations, ["leaderboards"]);
 });

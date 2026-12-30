@@ -54,6 +54,8 @@ test("onboarding permission checks use the resolved macOS feature gate", () => {
       "macAccessibilityChecksEnabled: shouldInitializeMacAccessibilityFeatures(currentStepId)"
     )
   );
+  assert.match(source, /reconcileAccessibilitySkippedOnContinue\(\{/);
+  assert.doesNotMatch(source, /useLocalStorage\(\s*ACCESSIBILITY_SKIPPED_KEY/);
 });
 
 test("no onboarding route hands an older build's pending pick to the tray", () => {
@@ -272,6 +274,58 @@ test("notes starts with Skip and switches to Continue after a calendar connects"
     getNotesFooterAction({ setupDecisionPending: true, hasConnectedCalendar: false }),
     "loading"
   );
+});
+
+test("assistant-hotkey starts with Skip, switches to Continue on confirm, and skips past assistant-demo", async () => {
+  const {
+    getAssistantHotkeyFooterAction,
+    getOnboardingRoute,
+    getStepAfterSkippingAssistantHotkey,
+  } = await load();
+
+  assert.equal(
+    getAssistantHotkeyFooterAction({
+      setupDecisionPending: false,
+      assistantHotkeyConfirmed: false,
+    }),
+    "skip"
+  );
+  assert.equal(
+    getAssistantHotkeyFooterAction({
+      setupDecisionPending: false,
+      assistantHotkeyConfirmed: true,
+    }),
+    "continue"
+  );
+  assert.equal(
+    getAssistantHotkeyFooterAction({
+      setupDecisionPending: true,
+      assistantHotkeyConfirmed: false,
+    }),
+    "loading"
+  );
+  assert.equal(
+    getAssistantHotkeyFooterAction({
+      setupDecisionPending: true,
+      assistantHotkeyConfirmed: true,
+    }),
+    "loading"
+  );
+
+  const standardRoute = getOnboardingRoute({
+    authPath: "account",
+    setupMode: null,
+    agentAllowed: true,
+  });
+  assert.equal(getStepAfterSkippingAssistantHotkey(standardRoute), "setup-choice");
+
+  const enterpriseRoute = getOnboardingRoute({
+    authPath: "account",
+    setupMode: null,
+    agentAllowed: true,
+    skipSetupChoice: true,
+  });
+  assert.equal(getStepAfterSkippingAssistantHotkey(enterpriseRoute), null);
 });
 
 test("enterprise workspace entitlement requires a current paid entitlement", async () => {
@@ -627,7 +681,7 @@ test("SetupChoiceStep sends Local straight to its step, with no warning dialog",
   assert.doesNotMatch(source, /warnings\.local|warnings\.\$\{/);
   assert.doesNotMatch(source, /onboarding-setup-warning-hero/);
   assert.match(source, /onClick=\{\(\) => onSelect\("local"\)\}/);
-  assert.match(source, /setupChoice\.local\.features\.setup/);
+  assert.match(source, /setupChoice\.local\.tradeoffs\.space/);
   assert.doesNotMatch(source, /setupChoice\.local\.features\.models/);
 });
 

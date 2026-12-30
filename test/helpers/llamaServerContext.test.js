@@ -865,6 +865,165 @@ test("an old server exiting late does not take the new server's handle with it",
   manager.stopHealthCheck();
 });
 
+test(
+  "another process answering on the port before the server binds it is never taken for it",
+  {
+    skip:
+      !["linux", "darwin"].includes(process.platform) &&
+      "verifies real loopback listener ownership on Unix",
+  },
+  async (t) => {
+    // The port was only probed free; the server binds it once it is up, and
+    // whoever listens there first answers /health in its place
+    const port = await new Promise((resolve) => {
+      const probe = http.createServer();
+      probe.listen(0, "127.0.0.1", () => {
+        const { port: free } = probe.address();
+        probe.close(() => resolve(free));
+      });
+    });
+    const received = [];
+    const intruder = http.createServer((req, res) => {
+      received.push(req.url);
+      res.end("ok");
+    });
+    await new Promise((resolve) => intruder.listen(port, "127.0.0.1", resolve));
+    t.after(() => intruder.close());
+
+    const manager = new LlamaServerManager();
+    manager.port = port;
+    const started = manager._startWithBinary(
+      process.execPath,
+      [
+        "-e",
+        `setTimeout(()=>require("http").createServer((q,s)=>s.end("ok")).listen(${port},"127.0.0.1"),300)`,
+      ],
+      process.env,
+      10000
+    );
+    t.after(() => manager.process?.kill("SIGKILL"));
+
+    // The other process answers while it listens there: the attempt gives up
+    // at once so the caller can retry on a fresh port
+    await assert.rejects(started, { portTaken: true });
+    assert.equal(manager.ready, false);
+    assert.equal(manager.process, null);
+    assert.ok(received.length > 0, "the other process was polled");
+  }
+);
+
+test("a late owner check cannot revive an exited llama-server", async () => {
+  const manager = new LlamaServerManager();
+  manager.port = 8221;
+  manager.checkHealth = async () => true;
+  manager.checkPortOwner = (child) =>
+    new Promise((resolve) => child.once("close", () => resolve("child")));
+
+  await assert.rejects(
+    manager._startWithBinary(process.execPath, ["-e", "process.exit(1)"], process.env, 10000),
+    /llama-server process died during startup.*exit code: 1/
+  );
+  assert.equal(manager.ready, false);
+  assert.equal(manager.process, null);
+});
+
+test("stop during the port scan prevents llama from spawning after shutdown", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.getServerBinaryPaths = () => ({ default: process.execPath, cpu: process.execPath });
+  const scan = Promise.withResolvers();
+  manager.findAvailablePort = () => scan.promise;
+  let launches = 0;
+  manager._startWithBinary = async () => {
+    launches++;
+    manager.ready = true;
+  };
+  const starting = manager.start(__filename);
+  await manager.stop();
+  scan.resolve(8221);
+  await assert.rejects(starting, { code: "LOCAL_MODEL_CANCELLED" });
+  assert.equal(launches, 0);
+  assert.equal(manager.port, null);
+  await manager.start(__filename);
+  assert.equal(launches, 1);
+});
+
+test("stopping during the owner check cancels startup without a backend retry", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.port = 8221;
+  manager.checkHealth = async () => true;
+  manager.checkPortOwner = async () => {
+    await manager.stop();
+    return "child";
+  };
+  manager.findAvailablePort = () => assert.fail("unexpected backend retry");
+  const binaries = { vulkan: process.execPath, cpu: process.execPath };
+  await assert.rejects(
+    manager._startWithGpuFallback(binaries, ["-e", "setTimeout(() => {}, 5000)", "--"], {}),
+    { code: "LOCAL_MODEL_CANCELLED" }
+  );
+  assert.equal(manager.ready, false);
+  assert.equal(manager.process, null);
+});
+
+test("a final startup timeout stops the live llama child before a retry", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.port = 8221;
+  manager.checkHealth = async () => true;
+  manager.checkPortOwner = async () => "none";
+  const start = () =>
+    manager._startWithBinary(
+      process.execPath,
+      ["-e", "setInterval(() => {}, 1000)"],
+      process.env,
+      1
+    );
+
+  const pending = start();
+  const child = manager.process;
+  await assert.rejects(pending, /llama-server failed to start within/);
+  assert.ok(child.exitCode != null || child.signalCode != null);
+  assert.equal(manager.process, null);
+  assert.equal(manager.ready, false);
+
+  manager.checkPortOwner = async () => "child";
+  await start();
+  assert.equal(manager.ready, true);
+});
+
+test("a llama-server port whose listener the OS still can't name at the deadline is trusted", async (t) => {
+  const manager = new LlamaServerManager();
+  manager._buildEnv = () => ({});
+  manager.findAvailablePort = async () => 8221;
+  manager.checkHealth = async () => true;
+  manager.checkPortOwner = async () => "unknown";
+  const spawned = [];
+  manager._startWithBinary = (function wrap(original) {
+    return function startWithBinary(binary, ...rest) {
+      spawned.push(binary);
+      // A short deadline: "unknown" is asked again until it runs out
+      const [, env, , signal] = rest;
+      return original.call(
+        this,
+        process.execPath,
+        ["-e", "setTimeout(()=>{},5000)"],
+        env,
+        300,
+        signal
+      );
+    };
+  })(manager._startWithBinary);
+  t.after(() => manager.process?.kill("SIGKILL"));
+  const baseArgs = manager._buildBaseArgs("/models/main.gguf", 8221, {});
+
+  // The health answer stands once the deadline runs out, as before the check
+  await manager._startWithGpuFallback(BINARIES, baseArgs, {});
+  assert.deepEqual(spawned, [BINARIES.vulkan]);
+  assert.equal(manager.ready, true);
+});
+
 test("usableContextSize reports the window the server actually has", async () => {
   await withStubServer({
     "/props": () => ({ payload: { default_generation_settings: { n_ctx: 32768 } } }),
@@ -1013,13 +1172,71 @@ function makeLadder(shouldFail, { contextSize = 32768 } = {}) {
   manager._startWithBinary = async (binary, args) => {
     const attempt = { binary, ctx: Number(args[args.indexOf("--ctx-size") + 1]) };
     attempts.push(attempt);
-    if (shouldFail(attempt)) throw new Error(`stub fail: ${binary} ctx=${attempt.ctx}`);
+    if (shouldFail(attempt, args)) throw new Error(`stub fail: ${binary} ctx=${attempt.ctx}`);
   };
   const baseArgs = manager._buildBaseArgs("/models/main.gguf", 8221, { contextSize });
   return { manager, attempts, baseArgs, options: { contextSize } };
 }
 
 const BINARIES = { vulkan: "/bin/vulkan", cpu: "/bin/cpu" };
+
+test("llama status only reports an active backend for a live, ready server", () => {
+  const manager = new LlamaServerManager();
+  manager.isAvailable = () => true;
+  manager.modelPath = "/models/main.gguf";
+  manager.activeBackend = "vulkan";
+  manager.process = {};
+  const status = () => {
+    const { running, backend, gpuAccelerated } = manager.getStatus();
+    return { running, backend, gpuAccelerated };
+  };
+  const inactive = { running: false, backend: null, gpuAccelerated: false };
+  assert.deepEqual(status(), inactive);
+  manager.ready = true;
+  assert.equal(manager.getStatus().modelName, "main");
+  assert.deepEqual(status(), { running: true, backend: "vulkan", gpuAccelerated: true });
+
+  // A crash marks the process exited before close drains stdio and clears the handle.
+  manager.process.exitCode = 1;
+  assert.deepEqual(status(), inactive);
+  manager.process = null;
+  manager.ready = false;
+  assert.deepEqual(status(), inactive);
+
+  manager.process = {};
+  manager.ready = true;
+  manager.activeBackend = "cpu";
+  manager._recordGpuFallback("driver unavailable");
+  assert.deepEqual(status(), { running: true, backend: "cpu", gpuAccelerated: false });
+  assert.equal(manager.getStatus().gpuFailed, true);
+  assert.equal(manager.getStatus().gpuFailReason, "driver unavailable");
+});
+
+test("stop during a retry port scan prevents another backend launch", async () => {
+  const { manager, attempts, baseArgs, options } = makeLadder(() => true);
+  manager.findAvailablePort = async () => {
+    await manager.stop();
+    return 8222;
+  };
+  await assert.rejects(manager._startWithGpuFallback(BINARIES, baseArgs, options), {
+    code: "LOCAL_MODEL_CANCELLED",
+  });
+  assert.equal(attempts.length, 1);
+});
+
+test("each retry binds the newly selected health-check port", async () => {
+  const ports = [];
+  const { manager, baseArgs, options } = makeLadder((attempt, args) => {
+    ports.push(Number(args[args.indexOf("--port") + 1]));
+    return attempt.binary === BINARIES.vulkan;
+  });
+  manager.port = 8221;
+  manager.findAvailablePort = async () => manager.port + 1;
+  await manager._startWithGpuFallback(BINARIES, baseArgs, options);
+  assert.deepEqual(ports, [8221, 8222, 8223]);
+  assert.equal(manager.port, ports.at(-1));
+  assert.equal(baseArgs[baseArgs.indexOf("--port") + 1], "8221");
+});
 
 test("a Vulkan start that fails at a grown context retries smaller before dropping to CPU", async () => {
   // Vulkan only succeeds at the baseline context.
@@ -1061,4 +1278,477 @@ test("a context step-down is recorded, so the server reports what it actually ha
   // Otherwise the preflight would believe the request still fits and send a
   // prompt the server cannot take.
   assert.equal(manager.contextSize, 16384);
+});
+
+test("#3511: a launch error in _startWithBinary skips sibling Vulkan rungs and jumps straight to CPU", async (t) => {
+  const { EventEmitter } = require("events");
+  const Module = require("module");
+  const llamaServerPath = require.resolve("../../src/helpers/llamaServer.js");
+
+  for (const mode of ["sync-throw", "async-error"]) {
+    const spawns = [];
+    const origLoad = Module._load;
+    const origCached = require.cache[llamaServerPath];
+    delete require.cache[llamaServerPath];
+    Module._load = function (request, parent, isMain) {
+      if (request === "child_process") {
+        return {
+          ...origLoad.call(this, request, parent, isMain),
+          spawn(binary, args) {
+            spawns.push({
+              binary,
+              ctx: Number(args[args.indexOf("--ctx-size") + 1]),
+              draft: args.includes("-md"),
+            });
+            if (binary === "/bin/vulkan" && mode === "sync-throw") {
+              throw Object.assign(new Error("spawn UNKNOWN"), {
+                code: "UNKNOWN",
+                syscall: "spawn",
+              });
+            }
+            const child = Object.assign(new EventEmitter(), {
+              pid: binary === "/bin/cpu" ? 4242 : undefined,
+              killed: false,
+              exitCode: binary === "/bin/vulkan" ? -13 : null,
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill() {
+                this.killed = true;
+              },
+            });
+            if (binary === "/bin/vulkan" && mode === "async-error") {
+              setImmediate(() => {
+                child.emit(
+                  "error",
+                  Object.assign(new Error("spawn EACCES"), { code: "EACCES", syscall: "spawn" })
+                );
+                child.emit("close", -13, null);
+              });
+            }
+            return child;
+          },
+        };
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const IsolatedLlamaServerManager = require(llamaServerPath);
+      const manager = new IsolatedLlamaServerManager();
+      manager._buildEnv = () => ({});
+      manager._killCurrentProcess = async () => {
+        manager.process = null;
+      };
+      manager.findAvailablePort = async () => 8221;
+      manager.checkHealth = async () => spawns.at(-1)?.binary === "/bin/cpu";
+      // The fake process has no socket: whoever answers is taken to be the child
+      manager.checkPortOwner = async () => "child";
+      manager.draftModelPath = "/models/draft.gguf";
+      const baseArgs = manager._buildBaseArgs("/models/main.gguf", 8221, { contextSize: 32768 });
+
+      await manager._startWithGpuFallback(BINARIES, baseArgs, { contextSize: 32768 }, [
+        "-md",
+        "/models/draft.gguf",
+      ]);
+
+      assert.deepEqual(
+        spawns,
+        [
+          { binary: "/bin/vulkan", ctx: 32768, draft: true },
+          { binary: "/bin/cpu", ctx: 32768, draft: true },
+        ],
+        `mode=${mode} skips Vulkan no-draft and reduced-context rungs`
+      );
+      assert.equal(manager.activeBackend, "cpu");
+      manager.process = null;
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[llamaServerPath];
+      if (origCached) require.cache[llamaServerPath] = origCached;
+    }
+  }
+  t.diagnostic("verified both sync spawn throw and async child error");
+});
+
+test("a port-owner lookup that fails once does not fail the llama start", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.port = 8221;
+  manager.checkHealth = async () => true;
+  const answers = ["unknown", "child"];
+  manager.checkPortOwner = async () => answers.shift() ?? "child";
+
+  await manager._startWithBinary(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)"],
+    process.env,
+    10000
+  );
+  assert.equal(manager.ready, true);
+  assert.deepEqual(answers, []);
+});
+
+test("a llama port another process holds fails the start without blaming the GPU", async () => {
+  const { manager, attempts, baseArgs, options } = makeLadder(() => false);
+  manager._startWithBinary = async (binary) => {
+    attempts.push({ binary });
+    throw Object.assign(new Error("another process is listening on port 8221"), {
+      portTaken: true,
+    });
+  };
+  await assert.rejects(manager._startWithGpuFallback(BINARIES, baseArgs, options), {
+    portTaken: true,
+  });
+  assert.deepEqual(
+    attempts.map((attempt) => attempt.binary),
+    [BINARIES.vulkan]
+  );
+});
+
+test("the next llama port scan starts past a port another process holds", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.port = 8221;
+  manager.checkHealth = async () => true;
+  manager.checkPortOwner = async () => "other";
+
+  await assert.rejects(
+    manager._startWithBinary(
+      process.execPath,
+      ["-e", "setInterval(() => {}, 1000)"],
+      process.env,
+      10000
+    ),
+    { portTaken: true }
+  );
+  assert.equal(manager.takenPort, 8221);
+  assert.notEqual(await manager.findAvailablePort(), 8221);
+});
+
+test("a llama port-owner lookup tool that can't run trusts the health answer at once", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.port = 8221;
+  manager.checkHealth = async () => true;
+  manager.checkPortOwner = async () => "unavailable";
+  const startedAt = Date.now();
+
+  await manager._startWithBinary(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)"],
+    process.env,
+    120000
+  );
+  assert.ok(Date.now() - startedAt < 10000);
+  assert.equal(manager.ready, true);
+});
+
+test("a llama port-owner lookup that stays unknown fails open after the cap without waiting for the deadline", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.port = 8221;
+  manager.checkHealth = async () => true;
+  let checks = 0;
+  manager.checkPortOwner = async () => {
+    checks++;
+    return "unknown";
+  };
+  const startedAt = Date.now();
+
+  await manager._startWithBinary(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)"],
+    process.env,
+    120000
+  );
+  assert.ok(Date.now() - startedAt < 10000);
+  assert.equal(checks, 3);
+  assert.equal(manager.ready, true);
+});
+
+// An "unknown" from a poll where the port answered must not outlive that
+// answer: a server that then stops answering is a plain timeout, which lets
+// the ladder fall back to the next backend.
+test("an early unknown port owner doesn't decide a later llama timeout", async (t) => {
+  const manager = new LlamaServerManager();
+  t.after(() => manager.stop());
+  manager.port = 8221;
+  let healthChecks = 0;
+  manager.checkHealth = async () => ++healthChecks === 1;
+  manager.checkPortOwner = async () => "unknown";
+
+  const error = await manager
+    ._startWithBinary(process.execPath, ["-e", "setInterval(() => {}, 1000)"], process.env, 300)
+    .then(
+      () => null,
+      (err) => err
+    );
+  assert.match(error?.message ?? "", /llama-server failed to start within 300ms/);
+  assert.ok(healthChecks >= 2);
+  assert.equal(manager.process, null);
+});
+
+test("#3822: real _startWithBinary classifies Windows Code Integrity exits (0xC0E90002 / 0xC0000428), skips sibling rungs, remembers failure across restarts, and clears on reset", async (t) => {
+  const { EventEmitter } = require("events");
+  const Module = require("module");
+  const llamaServerPath = require.resolve("../../src/helpers/llamaServer.js");
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+  t.after(() => {
+    Object.defineProperty(process, "platform", originalPlatform);
+    delete process.env.LLAMA_GPU_FAILED;
+    delete process.env.LLAMA_GPU_FAILED_REASON;
+  });
+
+  for (const ntstatus of [0xc0e90002, 0xc0000428]) {
+    const expectedReason = `exit code 0x${ntstatus.toString(16).toUpperCase()}`;
+    const spawns = [];
+    const origLoad = Module._load;
+    const origCached = require.cache[llamaServerPath];
+    delete require.cache[llamaServerPath];
+    delete process.env.LLAMA_GPU_FAILED;
+    delete process.env.LLAMA_GPU_FAILED_REASON;
+
+    Module._load = function (request, parent, isMain) {
+      if (request === "child_process") {
+        return {
+          ...origLoad.call(this, request, parent, isMain),
+          spawn(binary, args) {
+            spawns.push({
+              binary,
+              ctx: Number(args[args.indexOf("--ctx-size") + 1]),
+              draft: args.includes("-md"),
+            });
+            const isVulkan = binary === "/bin/vulkan";
+            const child = Object.assign(new EventEmitter(), {
+              pid: isVulkan ? 4141 : 4242,
+              killed: false,
+              exitCode: isVulkan ? ntstatus : null,
+              signalCode: null,
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill() {
+                if (!this.killed) {
+                  this.killed = true;
+                  this.exitCode = 0;
+                  setImmediate(() => this.emit("close", 0, null));
+                }
+              },
+            });
+            if (isVulkan) {
+              // Emit a noisy stderr line before close to prove Code Integrity exit code wins
+              setImmediate(() => {
+                child.stderr.emit("data", Buffer.from("error: optional plugin load warning\n"));
+                child.emit("close", ntstatus, null);
+              });
+            }
+            return child;
+          },
+        };
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const IsolatedLlamaServerManager = require(llamaServerPath);
+      const manager = new IsolatedLlamaServerManager();
+      const recordedFallbacks = [];
+      manager.onGpuFallback = (info) => recordedFallbacks.push(info);
+      manager._buildEnv = () => ({});
+      manager._killCurrentProcess = async () => {
+        manager.process = null;
+      };
+      manager.findAvailablePort = async () => 8221;
+      manager.checkHealth = async () => spawns.at(-1)?.binary === "/bin/cpu";
+      manager.checkPortOwner = async () => "child";
+      manager.draftModelPath = "/models/draft.gguf";
+      const baseArgs = manager._buildBaseArgs("/models/main.gguf", 8221, { contextSize: 32768 });
+
+      await manager._startWithGpuFallback(BINARIES, baseArgs, { contextSize: 32768 }, [
+        "-md",
+        "/models/draft.gguf",
+      ]);
+
+      assert.deepEqual(
+        spawns,
+        [
+          { binary: "/bin/vulkan", ctx: 32768, draft: true },
+          { binary: "/bin/cpu", ctx: 32768, draft: true },
+        ],
+        `0x${ntstatus.toString(16)} skips sibling Vulkan rungs`
+      );
+      assert.equal(manager.activeBackend, "cpu");
+      assert.equal(manager.getStatus().gpuFailed, true);
+      assert.equal(manager.getStatus().gpuFailReason, expectedReason);
+      assert.deepEqual(recordedFallbacks, [{ reason: expectedReason }]);
+
+      // Idle stop preserves the failure, and the next start skips Vulkan without re-spawning it
+      await manager.stop();
+      assert.equal(manager.getStatus().gpuFailed, true);
+      assert.equal(manager.getStatus().gpuFailReason, expectedReason);
+
+      spawns.length = 0;
+      await manager._startWithGpuFallback(BINARIES, baseArgs, { contextSize: 32768 }, [
+        "-md",
+        "/models/draft.gguf",
+      ]);
+      assert.deepEqual(
+        spawns.map((s) => s.binary),
+        ["/bin/cpu"],
+        "remembered failure skips Vulkan on subsequent starts"
+      );
+      assert.equal(manager.getStatus().gpuFailed, true);
+      assert.equal(manager.getStatus().gpuFailReason, expectedReason);
+
+      // A fresh manager after app restart inherits the failure persisted by IPC handlers
+      process.env.LLAMA_GPU_FAILED = "true";
+      process.env.LLAMA_GPU_FAILED_REASON = expectedReason;
+      const restarted = new IsolatedLlamaServerManager();
+      assert.equal(restarted.getStatus().gpuFailed, true);
+      assert.equal(restarted.getStatus().gpuFailReason, expectedReason);
+      delete process.env.LLAMA_GPU_FAILED;
+      delete process.env.LLAMA_GPU_FAILED_REASON;
+
+      // Retry/reset clears the recorded failure so Vulkan is tried again
+      manager.resetGpuDetection();
+      assert.equal(manager.getStatus().gpuFailed, false);
+      assert.equal(manager.getStatus().gpuFailReason, null);
+      manager.process = null;
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[llamaServerPath];
+      if (origCached) require.cache[llamaServerPath] = origCached;
+    }
+  }
+});
+
+test("#3822: multi-rung Vulkan failure records the final fatal Vulkan error and all-rungs-failed still records gpuFailed", async (t) => {
+  t.after(() => {
+    delete process.env.LLAMA_GPU_FAILED;
+    delete process.env.LLAMA_GPU_FAILED_REASON;
+  });
+
+  // Rung 1 (draft) fails with exit code 1; Rung 2 (plain Vulkan) fails with ErrorDeviceLost.
+  // The card should surface ErrorDeviceLost, not the recoverable draft failure.
+  const { manager, baseArgs, options } = makeLadder(() => false);
+  let vulkanTries = 0;
+  manager._startWithBinary = async (binary) => {
+    if (binary === BINARIES.vulkan) {
+      vulkanTries++;
+      if (vulkanTries === 1) {
+        throw Object.assign(new Error("draft unsupported"), { gpuFailureReason: "exit code 1" });
+      }
+      throw Object.assign(new Error("device lost"), {
+        gpuFailureReason: "ggml_vulkan: error ErrorDeviceLost",
+      });
+    }
+  };
+
+  await manager._startWithGpuFallback(BINARIES, baseArgs, options, [
+    "--model-draft",
+    "/d.gguf",
+    "--spec-type",
+    "draft-mtp",
+  ]);
+  assert.equal(manager.activeBackend, "cpu");
+  assert.equal(manager.getStatus().gpuFailed, true);
+  assert.equal(manager.getStatus().gpuFailReason, "ggml_vulkan: error ErrorDeviceLost");
+
+  // If every rung (including CPU) fails, gpuFailed is still recorded
+  manager.resetGpuDetection();
+  manager._startWithBinary = async (binary) => {
+    if (binary === BINARIES.vulkan) {
+      throw Object.assign(new Error("blocked"), {
+        isLaunchError: true,
+        gpuFailureReason: "exit code 0xC0E90002",
+      });
+    }
+    throw new Error("cpu failed too");
+  };
+  await assert.rejects(
+    () => manager._startWithGpuFallback(BINARIES, baseArgs, options, []),
+    /cpu failed too/
+  );
+  assert.equal(manager.getStatus().gpuFailed, true);
+  assert.equal(manager.getStatus().gpuFailReason, "exit code 0xC0E90002");
+});
+
+test("#3822: _startWithBinary waits for stdio close so late stderr is captured in gpuFailureReason", async () => {
+  const { EventEmitter } = require("events");
+  const Module = require("module");
+  const llamaServerPath = require.resolve("../../src/helpers/llamaServer.js");
+  const origLoad = Module._load;
+  const origCached = require.cache[llamaServerPath];
+  delete require.cache[llamaServerPath];
+
+  Module._load = function (request, parent, isMain) {
+    if (request === "child_process") {
+      return {
+        ...origLoad.call(this, request, parent, isMain),
+        spawn() {
+          const child = Object.assign(new EventEmitter(), {
+            pid: 5151,
+            killed: false,
+            exitCode: 1, // Already exited before close drains stderr
+            signalCode: null,
+            stdout: new EventEmitter(),
+            stderr: new EventEmitter(),
+            kill() {
+              this.killed = true;
+            },
+          });
+          setTimeout(() => {
+            child.stderr.emit("data", Buffer.from("ggml_vulkan: error ErrorDeviceLost\n"));
+            child.emit("close", 1, null);
+          }, 20);
+          return child;
+        },
+      };
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const IsolatedLlamaServerManager = require(llamaServerPath);
+    const manager = new IsolatedLlamaServerManager();
+    manager.port = 8221;
+    manager.checkHealth = async () => false;
+    await assert.rejects(
+      () => manager._startWithBinary("/bin/vulkan", [], {}, 5000),
+      (err) => {
+        assert.equal(err.gpuFailureReason, "ggml_vulkan: error ErrorDeviceLost");
+        return true;
+      }
+    );
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[llamaServerPath];
+    if (origCached) require.cache[llamaServerPath] = origCached;
+  }
+});
+
+test("#3822: a lower Vulkan rung succeeding clears gpuFailed instead of reporting a fallback", async (t) => {
+  t.after(() => {
+    delete process.env.LLAMA_GPU_FAILED;
+    delete process.env.LLAMA_GPU_FAILED_REASON;
+  });
+  const { manager, attempts, baseArgs, options } = makeLadder(() => false);
+  let vulkanTries = 0;
+  manager._startWithBinary = async (binary) => {
+    attempts.push({ binary });
+    if (binary === BINARIES.vulkan && ++vulkanTries === 1) {
+      throw Object.assign(new Error("draft failed"), { gpuFailureReason: "exit code 1" });
+    }
+  };
+
+  await manager._startWithGpuFallback(BINARIES, baseArgs, options, [
+    "--model-draft",
+    "/d.gguf",
+    "--spec-type",
+    "draft-mtp",
+  ]);
+
+  assert.equal(manager.activeBackend, "vulkan");
+  assert.equal(manager.getStatus().gpuFailed, false);
+  assert.equal(manager.getStatus().gpuFailReason, null);
 });

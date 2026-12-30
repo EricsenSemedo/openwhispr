@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import { Alert, Platform, View, Pressable } from 'react-native';
+import { Alert, Animated, Platform, View, Pressable } from 'react-native';
 import { Text } from '@/components/ui/Text';
 import Constants from 'expo-constants';
 import { router, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import { SettingsRow, SettingsSection } from '@/components/ui/SettingsSection';
 import { SettingsScreen } from '@/components/ui/SettingsScreen';
+import { PrivateWorkspaceSwitcher } from '@/components/notes/PrivateWorkspaceSwitcher';
 import { PlanBadge } from '@/components/ui/PlanBadge';
 import { UsageMeter } from '@/components/ui/UsageMeter';
 import { SystemIcon } from '@/components/ui/SystemIcon';
@@ -13,6 +14,7 @@ import { TabScreenHeader } from '@/components/ui/TabScreenHeader';
 import { GradientGlassSurface } from '@/components/ui/GradientGlassSurface';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useUsageStore } from '@/store/useUsageStore';
+import { waitForSuperwallIdentity } from '@/store/useSuperwallIdentityStore';
 import { useOnboardingStore } from '@/store/useOnboardingStore';
 import type { UsageInfo } from '@/data/remote/usageApi';
 import { createStripeBillingPortalSession } from '@/data/remote/billingApi';
@@ -21,16 +23,18 @@ import { openExternal, openMail } from '@/lib/openExternal';
 import { getAppStorefrontCountryCode, showAppStoreManageSubscriptions } from '@/lib/revenuecat';
 import { confirmAccountDeletion, confirmDestructive } from '@/lib/alerts';
 import { safeHaptics } from '@/lib/utils';
-import { iosColor } from '@/config/colors';
 import { getAccountDisplay } from '@/lib/accountDisplay';
+import { calendarOwnerUserId } from '@/lib/calendar/calendarAccountStatus';
 import { useSuperwallGate } from '@/hooks/useSuperwallGate';
 import { useAffiliateStore } from '@/store/useAffiliateStore';
 import { getAffiliateClientConfig } from '@/lib/affiliateLink';
 import { loadAffiliateOffer, type AffiliateOffer } from '@/lib/affiliateOffer';
 import { AccountCreatorLink, type CreatorOfferResult } from '@/components/AccountCreatorLink';
 import { SUPERWALL_PLACEMENTS } from '@/lib/superwall';
+import { useCardSurfaceStyle } from '@/components/ui/cardShadow';
+import { usePressScale } from '@/hooks/useMotion';
+import { LaptopWaveIcon } from '@/components/features/desktopLink/LaptopWaveIcon';
 
-const MUTED_ICON_BG = iosColor('systemGray2');
 const SHOW_GOOGLE_CALENDAR_INTEGRATION = Platform.OS === 'ios';
 const APP_STORE_SUBSCRIPTIONS_URL = 'itms-apps://apps.apple.com/account/subscriptions';
 const SUPPORT_EMAIL = 'support@openwhispr.com';
@@ -118,6 +122,7 @@ async function openGrantedBillingManagement(usage: UsageInfo): Promise<void> {
 }
 
 export default function AccountScreen() {
+  const cardSurfaceStyle = useCardSurfaceStyle();
   const params = useLocalSearchParams<{ superwallPlacement?: string }>();
   const { user, sessionCookie, isGuest, signOut, deleteAccount } = useAuthStore();
   // An anonymous onboarding session: Sign Out would revoke it (and the notes
@@ -127,7 +132,11 @@ export default function AccountScreen() {
   const usage = useUsageStore((s) => s.usage);
   const loadUsage = useUsageStore((s) => s.load);
   const resetOnboarding = useOnboardingStore((state) => state.reset);
-  const { register: registerSuperwallGate, isConfigured: superwallConfigured } = useSuperwallGate();
+  const {
+    register: registerSuperwallGate,
+    isConfigured: superwallConfigured,
+    requiresIdentity,
+  } = useSuperwallGate();
   const handledBillingIntentRef = useRef<string | null>(null);
   const billingContextRef = useRef({
     userId: user?.id,
@@ -205,6 +214,11 @@ export default function AccountScreen() {
         if (!currentUsage?.isSubscribed && intent === 'creator') {
           // Allocating stock for a paywall that can't open would waste the offer.
           if (!superwallConfigured) return 'unavailable';
+          if (requiresIdentity) {
+            const identified = await waitForSuperwallIdentity();
+            if (!isCurrent()) return 'cancelled';
+            if (!identified) return 'unavailable';
+          }
           creatorOffer = (await loadAffiliateOffer(isCurrent)) ?? undefined;
           if (!isCurrent()) return 'cancelled';
           if (!creatorOffer) return 'unavailable';
@@ -250,7 +264,7 @@ export default function AccountScreen() {
         affiliatePendingRef.current = false;
       }
     },
-    [loadUsage, registerSuperwallGate, superwallConfigured, user],
+    [loadUsage, registerSuperwallGate, requiresIdentity, superwallConfigured, user],
   );
 
   useEffect(() => {
@@ -266,6 +280,11 @@ export default function AccountScreen() {
     name: accountName,
     subtitle: accountSubtitle,
   } = getAccountDisplay(user, isGuest);
+  const {
+    scaleStyle: profileScaleStyle,
+    handlePressIn: handleProfilePressIn,
+    handlePressOut: handleProfilePressOut,
+  } = usePressScale({ pressedScale: 0.985 });
 
   return (
     <View className="flex-1 bg-systemBackground">
@@ -275,17 +294,19 @@ export default function AccountScreen() {
       />
       <SettingsScreen automaticallyAdjustKeyboardInsets keyboardShouldPersistTaps="handled">
         {(user || isGuest) && (
-          <Pressable
-            onPress={() => router.push('/(account)/profile')}
-            className="active:opacity-70"
-          >
-            <View
-              style={{ borderCurve: 'continuous' }}
-              className="mx-4 mb-5 flex-row items-center gap-3 rounded-[14px] p-3.5"
+          <Animated.View style={profileScaleStyle} className="mx-4 mb-4">
+            <Pressable
+              onPress={() => router.push('/(account)/profile')}
+              onPressIn={handleProfilePressIn}
+              onPressOut={handleProfilePressOut}
+              accessibilityRole="button"
+              accessibilityLabel={`${accountName}, ${accountSubtitle}`}
+              style={cardSurfaceStyle}
+              className="flex-row items-center gap-3 p-3.5 active:opacity-90"
             >
               <View className="h-11 w-11 items-center justify-center overflow-hidden rounded-full bg-brand">
                 <GradientGlassSurface shape="circle" />
-                <Text className="text-[17px] font-semibold text-white tracking-tight">
+                <Text className="text-[17px] font-semibold tracking-tight text-white">
                   {isGuest ? 'G' : initials}
                 </Text>
               </View>
@@ -306,9 +327,36 @@ export default function AccountScreen() {
                 size={13}
                 color="tertiaryLabel"
               />
-            </View>
-          </Pressable>
+            </Pressable>
+          </Animated.View>
         )}
+
+        <Pressable
+          testID="account-desktop-row"
+          accessibilityRole="button"
+          accessibilityLabel="Get OpenWhispr on your computer"
+          onPress={() => {
+            safeHaptics('selection');
+            router.push('/(account)/desktop');
+          }}
+          style={({ pressed }) => [cardSurfaceStyle, { opacity: pressed ? 0.85 : 1 }]}
+          className="mx-4 mb-5 flex-row items-center gap-3.5 p-3.5"
+        >
+          <View className="h-[46px] w-[46px] items-center justify-center">
+            <LaptopWaveIcon size={42} />
+          </View>
+          <View className="min-w-0 flex-1 gap-0.5">
+            <Text className="text-[16px] font-semibold text-label">
+              Get OpenWhispr on your computer
+            </Text>
+            <Text className="text-[13px] leading-[18px] text-secondaryLabel">
+              Dictate into any app and take meeting notes on Mac, Windows and Linux.
+            </Text>
+          </View>
+          <SystemIcon name="chevron.right" mdName="ChevronRight" size={13} color="tertiaryLabel" />
+        </Pressable>
+
+        <PrivateWorkspaceSwitcher />
 
         {user && usage ? (
           <SettingsSection title="Usage">
@@ -350,7 +398,7 @@ export default function AccountScreen() {
           />
         </SettingsSection>
 
-        {user && SHOW_GOOGLE_CALENDAR_INTEGRATION ? (
+        {calendarOwnerUserId(user) && SHOW_GOOGLE_CALENDAR_INTEGRATION ? (
           <SettingsSection title="Integrations">
             <SettingsRow
               iconStyle="line"
@@ -404,25 +452,38 @@ export default function AccountScreen() {
 
         <SettingsSection title="Onboarding">
           <SettingsRow
+            iconStyle="line"
             icon="arrow.counterclockwise"
             mdIcon="RotateCcw"
-            iconBg={MUTED_ICON_BG}
-            title="Reset onboarding"
-            subtitle="Replays the welcome flow on next launch"
+            title="Replay onboarding"
+            description="Replays the welcome flow on next launch"
             onPress={() => {
               confirmDestructive(
-                'Reset onboarding?',
+                'Replay onboarding?',
                 'You will see the onboarding flow again on next app launch.',
                 async () => {
                   await resetOnboarding();
                   Alert.alert('Done', 'Restart the app to replay onboarding.');
                 },
-                { destructiveLabel: 'Reset' },
+                { destructiveLabel: 'Replay' },
               );
             }}
             showChevron={false}
           />
         </SettingsSection>
+
+        {__DEV__ ? (
+          <SettingsSection title="Developer">
+            <SettingsRow
+              iconStyle="line"
+              icon="hammer"
+              mdIcon="Hammer"
+              title="Meeting debug"
+              description="Short session rotation and speaker pass timing"
+              onPress={() => router.push('/(account)/meeting-debug')}
+            />
+          </SettingsSection>
+        ) : null}
 
         <SettingsSection title="About">
           <SettingsRow
@@ -458,7 +519,7 @@ export default function AccountScreen() {
           />
         </SettingsSection>
 
-        <SettingsSection borderless>
+        <SettingsSection>
           {isAnonymous ? (
             <SettingsRow
               iconStyle="line"
@@ -479,10 +540,7 @@ export default function AccountScreen() {
               showChevron={false}
             />
           )}
-        </SettingsSection>
-
-        {user && !isAnonymous ? (
-          <SettingsSection borderless>
+          {user && !isAnonymous ? (
             <SettingsRow
               iconStyle="line"
               icon="trash"
@@ -492,8 +550,8 @@ export default function AccountScreen() {
               onPress={() => confirmAccountDeletion(deleteAccount)}
               showChevron={false}
             />
-          </SettingsSection>
-        ) : null}
+          ) : null}
+        </SettingsSection>
       </SettingsScreen>
     </View>
   );

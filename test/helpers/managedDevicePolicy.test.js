@@ -40,6 +40,7 @@ test("the admin console's export normalizes as encoded", () => {
   assert.equal(snapshot.policy.updates.mode, "it_managed");
   assert.equal(snapshot.policy.transcription.allowedLocalModels, null);
   assert.equal(snapshot.policy.meetings.transcriptionStart, "automatic");
+  assert.equal(snapshot.policy.meetings.participantNotification, "required");
 });
 
 test("fields and device values a later build reads are ignored; known ones stay strict", () => {
@@ -49,13 +50,22 @@ test("fields and device values a later build reads are ignored; known ones stay 
   assert.equal(snapshot.status, "valid");
   assert.equal(snapshot.requireSignIn, true);
   assert.equal(normalizeDeviceValues({ FutureSetting: true }).status, "absent");
-  assert.equal(
-    normalizeDeviceValues({ AuditLogPath: "", WipeLocalDataOnLaunch: false }).status,
-    "absent"
-  );
+  assert.equal(normalizeDeviceValues({ FutureString: "", FutureFlag: false }).status, "absent");
   const wrongType = defaultDevicePolicy();
   wrongType.features.connectorsEnabled = "no";
   assert.throws(() => normalizeDeviceValues({ Policy: JSON.stringify(wrongType) }));
+});
+
+// The meeting audit log (#3029) writes to AuditLogPath; a device that sets only
+// it is managed, so the log is on.
+test("AuditLogPath is read as a non-empty string and marks the device managed", () => {
+  const snapshot = normalizeDeviceValues({ AuditLogPath: "/var/log/openwhispr" });
+  assert.equal(snapshot.status, "valid");
+  assert.equal(snapshot.managed, true);
+  assert.equal(snapshot.auditLogPath, "/var/log/openwhispr");
+  assert.equal(normalizeDeviceValues({ RequireSignIn: false }).auditLogPath, null);
+  for (const AuditLogPath of ["", "  ", 5, true])
+    assert.throws(() => normalizeDeviceValues({ AuditLogPath }), String(AuditLogPath));
 });
 
 test("legacy alias works alone and cannot enable meetings denied by Policy", () => {
@@ -135,12 +145,14 @@ test("Windows reader exports the 64-bit machine key and keeps typed, Unicode val
   const values = await registryExport([
     `"Policy"="${policy}"`,
     '"RequireSignIn"=dword:00000000',
+    '"AuditLogPath"="C:\\\\ProgramData\\\\OpenWhispr\\\\Audit"',
     '"Unrelated"=hex(2):43,00,00,00',
   ])((...args) => {
     command = args;
   });
   assert.deepEqual(JSON.parse(values.Policy), defaultDevicePolicy());
   assert.equal(values.RequireSignIn, false);
+  assert.equal(values.AuditLogPath, "C:\\ProgramData\\OpenWhispr\\Audit");
   assert.equal(
     command[0],
     path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe")
@@ -161,7 +173,7 @@ test("Windows reader exports the 64-bit machine key and keeps typed, Unicode val
     '"Policy"=dword:00000001',
     '"Policy"=hex(7):7b,00,00,00,00,00',
   ])
-    await assert.rejects(registryExport([line])(), /Invalid registry value type/);
+    assert.deepEqual(Object.values(await registryExport([line])()), [null], line);
   // One reg.exe run when no key is deployed, which is every read on most machines.
   let runs = 0;
   const missing = registryWithoutPolicy();
@@ -204,7 +216,7 @@ test("a Policy REG_SZ holding line breaks reads as one value", async () => {
   ])();
   assert.deepEqual(JSON.parse(values.Policy), defaultDevicePolicy());
   assert.equal(values.RequireSignIn, false);
-  await assert.rejects(registryExport(['"Policy"="{', '  \\"version\\": 1'])(), /Invalid registry/);
+  assert.deepEqual(await registryExport(['"Policy"="{', '  \\"version\\": 1'])(), { Policy: null });
 });
 
 test("a REG_EXPAND_SZ value reads expanded, as PowerShell reads it", async (t) => {
@@ -227,11 +239,12 @@ test("a REG_EXPAND_SZ value reads expanded, as PowerShell reads it", async (t) =
 
 // reg.exe refused by a policy against registry tools, and PowerShell, which
 // still reads the key, writing `entries` (null: no key) where it is told to.
-function powershellRegistry(entries, calls = []) {
-  return async (command, args) => {
+function powershellRegistry(entries, calls = [], onPowerShell) {
+  return async (command, args, options) => {
     calls.push(path.win32.basename(command));
     if (path.win32.basename(command) === "reg.exe")
       return registryWithoutPolicy({ blocked: true })();
+    onPowerShell?.(command, args, options);
     // PowerShell rejects a ";" between try and catch, so the script must not have one.
     assert.doesNotMatch(args.at(-1), /\}\s*;\s*catch/);
     const file = /Set-Content -LiteralPath '((?:[^']|'')+)'/
@@ -242,21 +255,45 @@ function powershellRegistry(entries, calls = []) {
   };
 }
 
-test("with reg.exe blocked, PowerShell reads the deployment", async () => {
+test("with reg.exe blocked, PowerShell reads the deployment", async (t) => {
+  const originalModulePath = process.env.PSModulePath;
+  const originalExecPolicy = process.env.PSExecutionPolicyPreference;
+  process.env.PSModulePath = "C:\\Program Files\\PowerShell\\7\\Modules";
+  process.env.PSExecutionPolicyPreference = "AllSigned";
+  t.after(() => {
+    if (originalModulePath === undefined) delete process.env.PSModulePath;
+    else process.env.PSModulePath = originalModulePath;
+    if (originalExecPolicy === undefined) delete process.env.PSExecutionPolicyPreference;
+    else process.env.PSExecutionPolicyPreference = originalExecPolicy;
+  });
+
   const Policy = JSON.stringify(defaultDevicePolicy());
   const calls = [];
+  let psOptions;
   const deployed = { Policy, RequireSignIn: 0, DisableMeetingRecording: null };
-  assert.deepEqual(await readWindowsValues(powershellRegistry(deployed, calls)), {
-    Policy,
-    RequireSignIn: false,
-  });
+  assert.deepEqual(
+    await readWindowsValues(
+      powershellRegistry(deployed, calls, (_cmd, _args, options) => {
+        psOptions = options;
+      })
+    ),
+    {
+      Policy,
+      RequireSignIn: false,
+    }
+  );
   assert.deepEqual(calls, ["reg.exe", "powershell.exe"]);
+  assert.equal(
+    Object.keys(psOptions.env).some((key) => key.toLowerCase() === "psmodulepath"),
+    false
+  );
+  assert.equal(
+    Object.keys(psOptions.env).some((key) => key.toLowerCase() === "psexecutionpolicypreference"),
+    false
+  );
   assert.deepEqual(await readWindowsValues(powershellRegistry(null)), {});
   for (const entries of [{ RequireSignIn: "0" }, { Policy: 1 }, { RequireSignIn: [1] }])
-    await assert.rejects(
-      readWindowsValues(powershellRegistry(entries)),
-      /Invalid registry value type/
-    );
+    assert.deepEqual(Object.values(await readWindowsValues(powershellRegistry(entries))), [null]);
 });
 
 test("a failed PowerShell read isn't run again to look for evidence", async () => {
@@ -351,7 +388,9 @@ function linuxFileSystem(files, overrides = {}) {
     }),
     stat: async () => ({ uid: 0, mode: 0o755 }),
     open: async (filePath, flags) => {
-      assert.ok(flags & require("node:fs").constants.O_NOFOLLOW);
+      // Windows has no O_NOFOLLOW; everywhere else the reader must refuse symlinks.
+      const { O_NOFOLLOW } = require("node:fs").constants;
+      if (O_NOFOLLOW !== undefined) assert.ok(flags & O_NOFOLLOW);
       const value = files[filePath.split("/").at(-1)];
       if (value === undefined) throw Object.assign(new Error("missing"), { code: "ENOENT" });
       const data = Buffer.from(typeof value === "string" ? value : JSON.stringify(value));
@@ -377,11 +416,12 @@ test("Linux reads raw policy and separate device metadata", async () => {
   const values = await readLinuxValues({
     fileSystem: linuxFileSystem({
       "policy.json": defaultDevicePolicy(),
-      "device.json": { RequireSignIn: false },
+      "device.json": { RequireSignIn: false, AuditLogPath: "/var/log/openwhispr" },
     }),
   });
   assert.equal(JSON.parse(values.Policy).version, 1);
   assert.equal(values.RequireSignIn, false);
+  assert.equal(values.AuditLogPath, "/var/log/openwhispr");
   for (const options of [
     { directory: { mode: 0o777 } },
     { directory: { uid: 501 } },
@@ -393,9 +433,13 @@ test("Linux reads raw policy and separate device metadata", async () => {
         fileSystem: linuxFileSystem({ "policy.json": defaultDevicePolicy() }, options),
       })
     );
-  await assert.rejects(
-    readLinuxValues({ fileSystem: linuxFileSystem({ "device.json": { Policy: "{}" } }) })
-  );
+  const misplaced = await readLinuxValues({
+    fileSystem: linuxFileSystem({
+      "policy.json": defaultDevicePolicy(),
+      "device.json": { Policy: "{}" },
+    }),
+  });
+  assert.equal(misplaced.Policy, null);
 });
 
 function deviceReader({ evidence = false } = {}) {
@@ -436,6 +480,31 @@ test("a reader that can't tell whether a policy is deployed reads as absent, and
   await reader.manager.refresh();
   assert.equal(reader.manager.getSnapshot().status, "absent");
   assert.match(reader.warnings[0], /nor whether one is deployed/);
+  reader.manager.stop();
+});
+
+test("an invalid policy keeps its audit folder, so its refusals reach IT", async () => {
+  const reader = deviceReader();
+  const auditLogPath = "/var/log/openwhispr";
+  for (const invalid of [
+    async () => ({ Policy: "{not json", AuditLogPath: auditLogPath }),
+    // A registry value of the wrong type, and a Policy placed in device.json.
+    () => registryExport(['"RequireSignIn"="1"', `"AuditLogPath"="${auditLogPath}"`])(),
+    () =>
+      readLinuxValues({
+        fileSystem: linuxFileSystem({
+          "device.json": { Policy: "{}", AuditLogPath: auditLogPath },
+        }),
+      }),
+  ]) {
+    reader.next = invalid;
+    await reader.manager.refresh();
+    assert.equal(reader.manager.getSnapshot().status, "invalid");
+    assert.equal(reader.manager.getSnapshot().auditLogPath, auditLogPath);
+  }
+  reader.next = async () => ({ Policy: "{not json" });
+  await reader.manager.refresh();
+  assert.equal(reader.manager.getSnapshot().auditLogPath, undefined);
   reader.manager.stop();
 });
 
@@ -519,4 +588,28 @@ test("a read that completes after stop does not land", async () => {
   finish({ RequireSignIn: false });
   await pending;
   assert.equal(reader.manager.getSnapshot().status, "loading");
+});
+
+test("WipeLocalDataOnLaunch and WipeLocalDataIncludesModels normalize and validate types", () => {
+  const tokenOnly = normalizeDeviceValues({ WipeLocalDataOnLaunch: "offboard-2026-01" });
+  assert.equal(tokenOnly.status, "valid");
+  assert.equal(tokenOnly.managed, true);
+  assert.equal(tokenOnly.wipeLocalDataOnLaunch, "offboard-2026-01");
+  assert.equal(tokenOnly.wipeLocalDataIncludesModels, false);
+
+  // Blank token is treated as unset.
+  assert.equal(normalizeDeviceValues({ WipeLocalDataOnLaunch: "   " }).status, "absent");
+
+  // WipeLocalDataIncludesModels alone does not make a device managed, but keeps its boolean value.
+  const modelsOnly = normalizeDeviceValues({ WipeLocalDataIncludesModels: true });
+  assert.equal(modelsOnly.status, "absent");
+  assert.equal(modelsOnly.managed, false);
+  assert.equal(modelsOnly.wipeLocalDataIncludesModels, true);
+
+  assert.equal(normalizeDeviceValues({ WipeLocalDataIncludesModels: false }).status, "absent");
+
+  // Wrong types fail validation.
+  assert.throws(() => normalizeDeviceValues({ WipeLocalDataOnLaunch: 123 }));
+  assert.throws(() => normalizeDeviceValues({ WipeLocalDataIncludesModels: "true" }));
+  assert.throws(() => normalizeDeviceValues({ WipeLocalDataIncludesModels: null }));
 });

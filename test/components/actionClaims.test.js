@@ -25,6 +25,106 @@ const call = (name, extra = {}) => ({
 const sent = (name = "email_draft", extra = {}) =>
   call(name, { metadata: { status: "sent", ...extra } });
 
+test("desktop receipts require literal names, ordered clicks, matching apps and no extra actions", async () => {
+  const { localDesktopRequest, desktopRequestFulfilled } = await load();
+  for (const text of [
+    "Click A, then click B if it appears.",
+    "Click A then click B and verify the result",
+    "Click A then click B then click C",
+    "Click A instead of B",
+    "Click A. If a notice appears, dismiss it.",
+    "Click A in Calendar. If a notice appears, approve it.",
+    "Click A in Calendar, then click B. If a notice appears, close it.",
+    "Open Calendar. If a notice appears, dismiss it.",
+    "Open https://example.org",
+    "Open Mail and check the inbox",
+    "How do I click Save?",
+  ])
+    assert.equal(localDesktopRequest(text), undefined, text);
+  const step = (toolName, input, output) => ({
+    toolCalls: [{}],
+    toolResults: [{ toolName, input, output }],
+  });
+  const open = step("open_desktop_target", {}, { opened: "Calendar", kind: "app" });
+  const launch = localDesktopRequest("Open Calendar.");
+  assert.ok(desktopRequestFulfilled(launch, [], [open]));
+  for (const output of [
+    { preview: true },
+    { opened: "Mail", kind: "app" },
+    { opened: "Calendar", kind: "folder" },
+  ])
+    assert.equal(
+      desktopRequestFulfilled(launch, [], [step("open_desktop_target", {}, output)]),
+      false
+    );
+  const request = localDesktopRequest(
+    "Click the Add button in Calendar, then click Save on the next page."
+  );
+  const add = { name: "Add", app: "Calendar" };
+  const save = { name: "Save", app: "Calendar" };
+  const click = step("desktop_action", { action: "act" }, { completedSteps: 1 });
+  const observe = step("desktop_action", { action: "observe" }, "screen");
+  assert.ok(desktopRequestFulfilled(localDesktopRequest("Click Add"), [add], [observe, click]));
+  assert.ok(desktopRequestFulfilled(request, [add, save], [open, click, observe, click]));
+  const recovery = localDesktopRequest(
+    "Click Add in Calendar. If a notice blocks it, dismiss it first."
+  );
+  const dismiss = { name: "Dismiss", app: "Calendar" };
+  assert.ok(desktopRequestFulfilled(recovery, [add], [observe, click]));
+  assert.ok(desktopRequestFulfilled(recovery, [dismiss, add], [observe, click, click]));
+  for (const buttons of [[add, dismiss], [save, add], [{ ...dismiss, app: "Mail" }, add], [add]])
+    assert.equal(desktopRequestFulfilled(recovery, buttons, [click, click]), false);
+  for (const buttons of [[add], [save, add], [add, { ...save, app: "Mail" }], [add, add]])
+    assert.equal(desktopRequestFulfilled(request, buttons, [click, click]), false);
+  for (const other of [
+    { toolCalls: [{}], toolResults: [] },
+    { ...click, toolCalls: [{}, {}] },
+    step("desktop_action", { action: "observe" }, { error: "stopped" }),
+    step("create_note", {}, {}),
+  ])
+    assert.equal(desktopRequestFulfilled(request, [add, save], [other, click, click]), false);
+});
+
+test("only direct click sequences and affirmative completion reports need click receipts", async () => {
+  const { requestedClickSequence, claimsClickSequence, confirmedClicks } = await load();
+  assert.equal(requestedClickSequence("Please click A, then click B, then click C."), 3);
+  assert.equal(
+    claimsClickSequence('The notice was dismissed. I clicked the **"Save"** button.', true),
+    true
+  );
+  for (const text of [
+    "Click A",
+    'Click "Save then click Next"',
+    "How do I click A, then click B?",
+    "Click A, then click B if it appears.",
+  ])
+    assert.equal(requestedClickSequence(text), 0, text);
+  for (const reply of ["Done!", "I’ve clicked both buttons.", "Clicked A, then clicked B."]) {
+    assert.equal(claimsClickSequence(reply), true, reply);
+  }
+  for (const reply of [
+    "I clicked A.",
+    "I clicked A, then couldn't find B.",
+    "I clicked A, then stopped.",
+    "Click A and then click B.",
+    "I can’t confirm that both were clicked.",
+  ])
+    assert.equal(claimsClickSequence(reply), false, reply);
+  const clicks = call("desktop_action", {
+    arguments: JSON.stringify({ action: "act", steps: [{ type: "click" }, { type: "click" }] }),
+    metadata: { completedSteps: 1 },
+  });
+  assert.equal(confirmedClicks(clicks), 1);
+  for (const patch of [
+    { failed: true },
+    { arguments: "invalid" },
+    { name: "open_desktop_target" },
+    { metadata: { completedSteps: 1, preview: true } },
+    { metadata: { completedSteps: 1, pendingConfirmation: true } },
+  ])
+    assert.equal(confirmedClicks({ ...clicks, ...patch }), 0);
+});
+
 test("a send cannot back a claim that a note was created, this turn or earlier", async () => {
   for (const calls of ["turnCalls", "earlierCalls"]) {
     assert.equal(
@@ -38,6 +138,21 @@ test("a send cannot back a claim that a note was created, this turn or earlier",
     assert.equal(
       await unbacked("The note has been created.", { [calls]: [call("create_note")] }),
       false
+    );
+  }
+});
+
+test("a teamspace note's card backs a created claim only once the user approved it", async () => {
+  const card = (status) =>
+    call("create_note", { metadata: { card: "note", kind: "create", status, title: "Plan" } });
+  assert.equal(await unbacked("I've created the note.", { turnCalls: [card("saved")] }), false);
+  const partial = call("create_note", { failed: true, metadata: { createdFolder: "Plans" } });
+  assert.equal(await unbacked("I've created the note.", { turnCalls: [partial] }), true);
+  for (const status of ["declined", "failed", "outdated", "not_saved"]) {
+    assert.equal(
+      await unbacked("I've created the note.", { turnCalls: [card(status)] }),
+      true,
+      status
     );
   }
 });
@@ -357,6 +472,34 @@ test("a service named as where it went is not a person it went to", async () => 
   assert.equal(await unbacked("I posted it to Sam.", { earlierCalls: [toEng] }), true);
 });
 
+test("a Salesforce write backs saying so, and only one that went out", async () => {
+  const isOffered = (name) => name.startsWith("salesforce_") || OFFERED.has(name);
+  const destination = "Opportunity: Acme renewal (006000000000001AAA)";
+  const exported = sent("salesforce_export_conversation", { destination });
+  const fields = sent("salesforce_update_fields", { destination });
+  const uncertain = call("salesforce_export_conversation", {
+    metadata: { status: "unknown", destination },
+  });
+  const refused = call("salesforce_export_conversation", {
+    metadata: { status: "failed", destination },
+  });
+  const cases = [
+    ["I've sent the meeting summary to Salesforce.", { turnCalls: [exported] }, false],
+    ["I've sent the field values to Salesforce.", { turnCalls: [fields] }, false],
+    ["I've sent the meeting summary to Salesforce.", { turnCalls: [uncertain] }, false],
+    ["Your summary has been posted to Acme renewal.", { turnCalls: [exported] }, false],
+    ["I've created it in Salesforce.", { turnCalls: [exported] }, false],
+    ["I sent the summary to Salesforce.", { earlierCalls: [exported] }, false],
+    ["I sent the summary to Acme.", { earlierCalls: [exported] }, false],
+    ["I sent the summary to Gabe.", { earlierCalls: [exported] }, true],
+    ["I've sent the meeting summary to Salesforce.", { turnCalls: [refused] }, true],
+    ["I've sent the meeting summary to Salesforce.", {}, true],
+    ["I've emailed the summary to Gabe.", { turnCalls: [exported] }, true],
+  ];
+  for (const [text, calls, expected] of cases)
+    assert.equal(await unbacked(text, { ...calls, isOffered }), expected, text);
+});
+
 test("a very long reply isn't checked, so matching never stalls the chat", async () => {
   const long = `${"word ".repeat(2_000)} I've sent the email to Gabe.`;
   assert.equal(await unbacked(long), false);
@@ -538,4 +681,11 @@ test("a report a lookup could be repeating is left alone; a first-person claim i
   assert.equal(await unbacked("It was sent to Acme.", { turnCalls }), false);
   assert.equal(await unbacked("It was sent to Acme."), true);
   assert.equal(await unbacked("I've sent it to Acme.", { turnCalls }), true);
+  for (const name of [
+    "salesforce_search_records",
+    "salesforce_get_record",
+    "salesforce_get_briefing",
+  ]) {
+    assert.equal(await unbacked("It was sent to Acme.", { turnCalls: [call(name)] }), false, name);
+  }
 });

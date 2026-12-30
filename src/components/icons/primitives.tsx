@@ -63,6 +63,90 @@ const glyph = (children: SVGProps<SVGSVGElement>["children"]) =>
     );
   };
 
+// Text-style marks for the note editor's formatting toolbar (highlight,
+// sub/superscript, colour, font, alignment, ruby), on the same 24px grid.
+const HighlighterMark = glyph(
+  <>
+    <path d="M14.5 4.5l5 5-8 8H6.5v-5z" />
+    <path d="M4 20.5h16" />
+  </>
+);
+
+const SubscriptMark = glyph(
+  <>
+    <path d="M4 5l8 10" />
+    <path d="M12 5l-8 10" />
+    <path d="M15.5 15.5c0-1.4 3.5-1.7 3.5.3 0 1.4-3.5 2.6-3.5 4.7h3.8" />
+  </>
+);
+
+const SuperscriptMark = glyph(
+  <>
+    <path d="M4 9l8 10" />
+    <path d="M12 9l-8 10" />
+    <path d="M15.5 4.5c0-1.4 3.5-1.7 3.5.3 0 1.4-3.5 2.6-3.5 4.7h3.8" />
+  </>
+);
+
+const TextColorMark = glyph(
+  <>
+    <path d="M6.5 16L12 3.5 17.5 16" />
+    <path d="M8.3 12h7.4" />
+    <path d="M4 20.5h16" />
+  </>
+);
+
+const FontFamilyMark = glyph(
+  <>
+    <path d="M4 19V7.5C4 5.6 5.1 4.5 7 4.5h1.5" />
+    <path d="M3 10.5h5" />
+    <path d="M12 19v-6.5c0-1.4 1-2.5 2.5-2.5h1" />
+    <path d="M11 14.5h5" />
+    <path d="M19.5 10v9" />
+  </>
+);
+
+const alignRows = (indents: [number, number][]) => (
+  <>
+    {indents.map(([from, to], i) => (
+      <path key={i} d={`M${from} ${5 + i * 4.67}H${to}`} />
+    ))}
+  </>
+);
+const AlignCenterMark = glyph(
+  alignRows([
+    [4, 20],
+    [7, 17],
+    [4, 20],
+    [7, 17],
+  ])
+);
+const AlignRightMark = glyph(
+  alignRows([
+    [4, 20],
+    [10, 20],
+    [4, 20],
+    [10, 20],
+  ])
+);
+const AlignJustifyMark = glyph(
+  alignRows([
+    [4, 20],
+    [4, 20],
+    [4, 20],
+    [4, 20],
+  ])
+);
+
+const RubyTextMark = glyph(
+  <>
+    <path d="M8 4h8" />
+    <path d="M5 20v-8h14v8" />
+    <path d="M5 16h14" />
+    <path d="M12 9v11" />
+  </>
+);
+
 const listRows = (x: number) => (
   <>
     <path d={`M${x} 6h11`} />
@@ -269,16 +353,6 @@ const EyeOffMark = glyph(
   </>
 );
 
-// Settings > Tone & Style, as drawn in the design: a square with a plus and a
-// sparkle at its corner.
-const SquareSparkleMark = glyph(
-  <>
-    <path d="M14 4H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-7" />
-    <path d="M12 9.5v5M9.5 12h5" />
-    <path d="M19 2.5v5M16.5 5h5" />
-  </>
-);
-
 // The chat's Fork action (Lucide's git-fork shape).
 const GitForkMark = glyph(
   <>
@@ -310,11 +384,27 @@ const MinimizeMark = glyph(
   </>
 );
 
+// The voice call's handset (its microphone toggle shares the note recording's MicOff).
+const PhoneMark = glyph(
+  <path d="M8.5 3.5H5.5a2 2 0 0 0-2 2.2C4.2 13.6 10.4 19.8 18.3 20.5a2 2 0 0 0 2.2-2v-3l-4-1.5-2 2a12 12 0 0 1-6.5-6.5l2-2z" />
+);
+
 const VolumeMark = glyph(
   <>
     <path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5z" />
     <path d="M16 9a5 5 0 0 1 0 6" />
     <path d="M19.4 18.4a9 9 0 0 0 0-12.8" />
+  </>
+);
+
+// The note recording's mute toggle: the vendored Nucleo microphone with a slash.
+const MicOffMark = glyph(
+  <>
+    <path d="M16 10V6a4 4 0 0 0-8 0v4a4 4 0 0 0 4 4 4 4 0 0 0 4-4Z" />
+    <path d="M20 10a8 8 0 0 1-16 0" />
+    <path d="M12 18v4" />
+    <path d="M8 22h8" />
+    <path d="m3 3 18 18" />
   </>
 );
 
@@ -379,6 +469,25 @@ const ChevronsUpDownMark = glyph(
   </>
 );
 
+// Tone & Style icon (Lucide's palette shape, 24px grid, 2px stroke).
+const PaletteMark = glyph(
+  <>
+    <circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
+    <circle cx="17.5" cy="10.5" r=".5" fill="currentColor" />
+    <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
+    <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
+    <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
+  </>
+);
+
+// Voice Assistant screen-region selector: classic crop frame, clearly distinct from Maximize.
+const SelectRegionMark = glyph(
+  <>
+    <path d="M6 2.5v13.5a2 2 0 0 0 2 2h13.5" />
+    <path d="M18 21.5V8a2 2 0 0 0-2-2H2.5" />
+  </>
+);
+
 export const ChevronsUpDown = createIcon("chevrons-up-down", ChevronsUpDownMark);
 export const Circle = createIcon("circle", CircleMark);
 export const ArrowUp = createIcon("arrow-up", ArrowUpMark);
@@ -395,8 +504,10 @@ export const MessageCircleQuestion = createIcon(
   "message-circle-question",
   MessageCircleQuestionMark
 );
+export const MicOff = createIcon("mic-off", MicOffMark);
 export const Minimize = createIcon("minimize", MinimizeMark);
 export const Office = createIcon("office", OfficeMark);
+export const Palette = createIcon("palette", PaletteMark);
 export const Italic = createIcon("italic", ItalicMark);
 export const Lightbulb = createIcon("lightbulb", LightbulbMark);
 export const List = createIcon("list", ListMark);
@@ -404,10 +515,19 @@ export const ListChecks = createIcon("list-checks", ListChecksMark);
 export const ListEnd = createIcon("list-end", ListEndMark);
 export const ListOrdered = createIcon("list-ordered", ListOrderedMark);
 export const Quote = createIcon("quote", QuoteMark);
+export const SelectRegion = createIcon("select-region", SelectRegionMark);
 export const SkillStack = createIcon("skill-stack", SkillStackMark);
 export const Strikethrough = createIcon("strikethrough", StrikethroughMark);
 export const Table = createIcon("table", TableMark);
-export const SquareSparkle = createIcon("square-sparkle", SquareSparkleMark);
+export const AlignCenter = createIcon("align-center", AlignCenterMark);
+export const AlignJustify = createIcon("align-justify", AlignJustifyMark);
+export const AlignRight = createIcon("align-right", AlignRightMark);
+export const FontFamily = createIcon("font-family", FontFamilyMark);
+export const Highlighter = createIcon("highlighter", HighlighterMark);
+export const RubyText = createIcon("ruby-text", RubyTextMark);
+export const Subscript = createIcon("subscript", SubscriptMark);
+export const Superscript = createIcon("superscript", SuperscriptMark);
+export const TextColor = createIcon("text-color", TextColorMark);
 export const TextSelect = createIcon("text-select", TextSelectMark);
 export const UserMinus = createIcon("user-minus", UserMinusMark);
 export const DoorOpen = createIcon("door-open", DoorOpenMark);
@@ -415,3 +535,4 @@ export const UserXmark = createIcon("user-xmark", UserXmarkMark);
 export const UserSettings = createIcon("user-settings", UserSettingsMark);
 export const EnvelopePlus = createIcon("envelope-plus", EnvelopePlusMark);
 export const Volume = createIcon("volume", VolumeMark);
+export const Phone = createIcon("phone", PhoneMark);

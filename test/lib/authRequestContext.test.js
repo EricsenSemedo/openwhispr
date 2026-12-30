@@ -213,9 +213,28 @@ test("a get-session 401 clears the binding so the app drops to guest", async (t)
 
   // better-fetch routes a received 401 to onError (handleAuthRequestError),
   // never through authContextFetch's network catch.
-  await auth.handleAuthRequestError({ request: sessionRequest(9, "token-a") });
+  await auth.handleAuthRequestError({
+    request: sessionRequest(9, "token-a"),
+    response: new Response(null, { status: 401 }),
+  });
 
   assert.equal(auth.getBoundSessionGeneration("user-a"), null);
+  assert.equal(auth.getRejectedSessionGeneration(), 9);
+  state.current = { token: "token-b", generation: 10 };
+  await auth.handleAuthRequestSuccess({
+    data: { user: { id: "user-b" } },
+    response: new Response("{}", { status: 200 }),
+    request: sessionRequest(10, "token-b"),
+  });
+  await assert.rejects(
+    auth.handleAuthRequestError({
+      request: sessionRequest(9, "token-a"),
+      response: new Response(null, { status: 401 }),
+    }),
+    { code: "AUTH_CONTEXT_CHANGED" }
+  );
+  assert.equal(auth.getRejectedSessionGeneration(), null);
+  assert.equal(auth.getBoundSessionGeneration("user-b"), 10);
 });
 
 async function failSessionFetch(t, auth, { signal } = {}) {
@@ -362,7 +381,7 @@ test("a window that follows main's scope never presents an offline account", asy
   assert.equal(auth.getOfflineAccount(), null);
 });
 
-test("a proxy's 403 or 404 says nothing about the credential", async (t) => {
+test("a proxy's 403 or 404 says nothing about the credential", async () => {
   const auth = await import("../../src/lib/authRequestContext.ts");
   for (const status of [403, 404, 407]) {
     auth.resetAuthRequestContextForTests();
@@ -378,6 +397,7 @@ test("a proxy's 403 or 404 says nothing about the credential", async (t) => {
         response: new Response("<html></html>", { status }),
       });
       assert.deepEqual(auth.getOfflineAccount(), { userId: "user-a", generation: 11 }, `${status}`);
+      assert.equal(auth.getRejectedSessionGeneration(), null);
     } finally {
       restore();
     }
@@ -533,4 +553,35 @@ test("each answer for a validated session refreshes the saved profile", async (t
   auth.commitValidatedAuthContext(17, "user-a");
   await answerSession(auth, 17, user);
   assert.equal(JSON.parse(values.get("openwhispr:accountProfile")).id, "user-a");
+});
+
+test("rejected get-session triggers a policy refresh once per generation", async (t) => {
+  const auth = await import("../../src/lib/authRequestContext.ts");
+  auth.resetAuthRequestContextForTests();
+  const state = { current: { token: "token-a", generation: 20 } };
+  t.after(installWindow(state));
+  const refreshes = [];
+  global.window.electronAPI.getEffectivePolicy = async (options) => {
+    refreshes.push(options);
+    return {};
+  };
+
+  await auth.handleAuthRequestError({
+    request: sessionRequest(20, "token-a"),
+    response: new Response("", { status: 401 }),
+  });
+  await auth.handleAuthRequestError({
+    request: sessionRequest(20, "token-a"),
+    response: new Response("", { status: 401 }),
+  });
+  assert.deepEqual(refreshes, [{ refresh: true }]);
+
+  // 200 with no user while a token is present also checks policy on a new generation.
+  state.current = { token: "token-b", generation: 21 };
+  await auth.handleAuthRequestSuccess({
+    request: sessionRequest(21, "token-b"),
+    response: new Response(JSON.stringify({ user: null, session: null }), { status: 200 }),
+    data: { user: null, session: null },
+  });
+  assert.deepEqual(refreshes, [{ refresh: true }, { refresh: true }]);
 });

@@ -72,6 +72,7 @@ function makeManager() {
   const hotkeyEvents = [];
   manager.hotkeyManager = {
     isInListeningMode: () => false,
+    getSlotHotkeys: () => [],
     logHotkeyEvent: (...args) => hotkeyEvents.push(args),
   };
   // Before mainWindow is attached, so its own teardown sends stay out of `sent`.
@@ -107,6 +108,32 @@ test("a physical release stops dictation without reporting a forced stop", (t) =
 
   const { manager, channels } = startPush(t);
   manager.handleWindowsPushKeyUp("Control+Space");
+
+  assert.deepEqual(channels(), ["prepare-dictation", "start-dictation", "stop-dictation"]);
+});
+
+// GNOME's portal starts a Hold with no hotkey argument, and Mutter sends no
+// Deactivated when a modifier is released before the hotkey's own key. The evdev
+// listener kept on the dictation hotkey in Hold reports that release through
+// main.js's dispatchNativeKeyUp, and it may stop only a push started for the same
+// key, so the portal's push has to carry the dictation hotkey.
+test("a GNOME portal Hold stops on the key listener's release of the dictation hotkey", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+  t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+
+  const { manager, channels } = makeManager();
+  manager.hotkeyManager.getCurrentHotkey = () => "Control+Shift+D";
+  manager._cachedActivationMode = "push";
+  const portalCallback = manager.createHotkeyCallback();
+
+  await portalCallback(undefined, "down");
+  t.mock.timers.tick(150);
+  manager.handleWindowsPushKeyUp("Control+Shift+F9");
+  assert.deepEqual(channels(), ["prepare-dictation", "start-dictation"], "another key's release");
+  manager.handleWindowsPushKeyUp("Control+Shift+D");
 
   assert.deepEqual(channels(), ["prepare-dictation", "start-dictation", "stop-dictation"]);
 });
@@ -300,6 +327,45 @@ for (const platform of ["win32", "linux"]) {
     });
   }
 }
+
+// KDE drops a transform's slot and adds it back on every registration.
+test(
+  "leaving capture on KDE binds each transform's shortcut again once",
+  { timeout: 5000 },
+  async () => {
+    const { manager } = makeManager();
+    const setCapture = installCaptureHandler(manager, "linux");
+    const { hotkeyManager } = manager;
+    const bound = new Map();
+    const registrations = [];
+    hotkeyManager.useKDE = true;
+    hotkeyManager.kdeManager = {
+      registerKeybinding: async (hotkey, slotName) => {
+        registrations.push(slotName);
+        // A refused slot isn't added back, which ends an endless loop so the test can fail.
+        if (registrations.length > 20) return false;
+        bound.set(slotName, hotkey);
+        return true;
+      },
+      unregisterKeybinding: async (slotName) => {
+        bound.delete(slotName);
+      },
+    };
+    await hotkeyManager.registerSlot("transform:polish", "F7", () => {}, { label: "Polish" });
+    await hotkeyManager.registerSlot("transform:shorten", "F6", () => {}, { label: "Shorten" });
+
+    await setCapture(true);
+    registrations.length = 0;
+    await setCapture(false);
+
+    assert.deepEqual(
+      registrations.filter((slot) => slot.startsWith("transform:")),
+      ["transform:polish", "transform:shorten"]
+    );
+    assert.equal(bound.get("transform:polish"), "F7");
+    assert.equal(bound.get("transform:shorten"), "F6");
+  }
+);
 
 test("macOS capture does not invoke the Windows/Linux Hold reset", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

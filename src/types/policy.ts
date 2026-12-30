@@ -48,14 +48,28 @@ export interface OrgPolicy {
      */
     connectorsEnabled?: boolean;
     /**
+     * Desktop UI control (instant actions, Background, and Control modes).
+     * Absent on servers that predate the field; absent means allowed.
+     */
+    desktopControlEnabled?: boolean;
+    /** Personal API keys and MCP access. Absent on older servers means allowed. */
+    apiAccessEnabled?: boolean;
+    /**
      * Retired agent-memory gate: the API stopped using it when it removed
      * assistant memory (openwhispr-api#243), but older API versions may still
      * send it. The app ignores it.
      */
     memoryEnabled?: boolean;
   };
-  /** Absent on older servers; absent means automatic. Unknown strings suppress auto-start. */
-  meetings?: { transcriptionStart?: string };
+  meetings?: {
+    /** Absent means automatic. Unknown values require a manual start. */
+    transcriptionStart?: string;
+    /** Absent means off. Unknown strings require participant notification. */
+    participantNotification?: string;
+    /** Absent means allowed. Unknown values require an internal invite. */
+    externalAttendees?: string;
+    internalDomains?: string[];
+  };
   sharing: {
     externalLinkSharing: ExternalSharingMode;
   };

@@ -73,6 +73,25 @@ test("auth token-state listener strips the Electron event object", () => {
   assert.equal(listeners.has("auth-token-state-changed"), false);
 });
 
+test("browser sign-in IPC invoke and status listener forward cleanly", async () => {
+  const { api, invocations, listeners } = loadPreloadApi();
+
+  await api.beginDesktopOAuthSignIn();
+  assert.deepEqual(invocations, [["auth-begin-oauth-signin"]]);
+
+  const payload = { status: "exchanging" };
+  let received;
+  const unsubscribe = api.onBrowserSignInStatus((status) => {
+    received = status;
+  });
+
+  listeners.get("auth-browser-sign-in-status")?.({ sender: "ipc" }, payload);
+
+  assert.equal(received, payload);
+  unsubscribe();
+  assert.equal(listeners.has("auth-browser-sign-in-status"), false);
+});
+
 test("account ownership operations forward the account and credential generation", async () => {
   const { api, invocations } = loadPreloadApi();
 
@@ -132,12 +151,21 @@ test("sync writes forward the sign-in that read them and the account a chat was 
   ]);
 });
 
-test("meeting stop forwards the optional expected recording session ID", async () => {
+test("meeting stop forwards the optional expected recording session ID and stop reason", async () => {
   const { api, invocations } = loadPreloadApi();
 
-  await api.meetingTranscriptionStop("meeting-2");
+  await api.meetingTranscriptionStop("meeting-2", "auto-end");
 
-  assert.deepEqual(invocations, [["meeting-transcription-stop", "meeting-2"]]);
+  assert.deepEqual(invocations, [["meeting-transcription-stop", "meeting-2", "auto-end"]]);
+});
+
+test("a meeting start the renderer refuses is forwarded for the audit log", async () => {
+  const { api, invocations } = loadPreloadApi();
+  const details = { noteId: 4, startSource: "record-button", reason: "POLICY_UNRESOLVABLE" };
+
+  await api.meetingRecordingRefused(details);
+
+  assert.deepEqual(invocations, [["meeting-recording-refused", details]]);
 });
 
 test("meeting system-audio availability forwards the scoped session", async () => {
@@ -150,20 +178,25 @@ test("meeting system-audio availability forwards the scoped session", async () =
   ]);
 });
 
-test("meeting auto-end listener strips the event and can unsubscribe", () => {
-  const { api, listeners } = loadPreloadApi();
-  const payload = { sessionId: "meeting-2" };
-  let received;
-  const unsubscribe = api.onMeetingAutoEndRequested((request) => {
-    received = request;
+for (const [method, channel, payload] of [
+  ["onMeetingAutoEndRequested", "meeting-auto-end-requested", { sessionId: "meeting-2" }],
+  ["onMeetingStopRequested", "meeting-stop-requested", { sessionId: "meeting-2" }],
+  ["onMeetingRecordingSwitched", "meeting-recording-switched", "Standup"],
+]) {
+  test(`${channel} listener strips the event and can unsubscribe`, () => {
+    const { api, listeners } = loadPreloadApi();
+    let received;
+    const unsubscribe = api[method]((request) => {
+      received = request;
+    });
+
+    listeners.get(channel)?.({ sender: "ipc" }, payload);
+
+    assert.equal(received, payload);
+    unsubscribe();
+    assert.equal(listeners.has(channel), false);
   });
-
-  listeners.get("meeting-auto-end-requested")?.({ sender: "ipc" }, payload);
-
-  assert.equal(received, payload);
-  unsubscribe();
-  assert.equal(listeners.has("meeting-auto-end-requested"), false);
-});
+}
 
 test("note and folder sync receipts forward their originating sign-in", async () => {
   const { api, invocations } = loadPreloadApi();
@@ -174,8 +207,9 @@ test("note and folder sync receipts forward their originating sign-in", async ()
   });
   await api.markNoteSyncedIfUnchanged(1, snapshot, "cloud-note", null, "owner", 2, null, 9);
   await api.markFolderSyncedIfUnchanged(2, snapshot, "cloud-folder", 9);
-  await api.hardDeleteNote(1, 9);
-  await api.hardDeleteFolder(2, 9);
+  const expected = { client_note_id: "client-note", sync_status: "synced" };
+  await api.hardDeleteNote(1, 9, { expected });
+  await api.hardDeleteFolder(2, 9, { preserveDirtyNotes: true });
   const candidates = { notes: ["client-note"], folders: [] };
   await api.getPrivatePlacementBackupCandidates(9);
   await api.getPrivatePlacementBackupRows(9, candidates);
@@ -193,8 +227,8 @@ test("note and folder sync receipts forward their originating sign-in", async ()
     ],
     ["db-mark-note-synced-if-unchanged", 1, snapshot, "cloud-note", null, "owner", 2, null, 9],
     ["db-mark-folder-synced-if-unchanged", 2, snapshot, "cloud-folder", 9],
-    ["db-hard-delete-note", 1, 9],
-    ["db-hard-delete-folder", 2, 9],
+    ["db-hard-delete-note", 1, 9, { expected }],
+    ["db-hard-delete-folder", 2, 9, { preserveDirtyNotes: true }],
     ["db-get-private-placement-backup-candidates", 9],
     ["db-get-private-placement-backup-rows", 9, candidates],
     ["db-queue-unlinked-private-folders", 9],
@@ -205,8 +239,12 @@ test("dictation lifecycle reports reach main", async () => {
   const { api, invocations } = loadPreloadApi();
 
   await api.dictationLifecycleStateChanged("preparing", "take-1");
+  await api.dictationLifecycleStateChanged("recording", "take-1", true);
 
-  assert.deepEqual(invocations, [["dictation-lifecycle-state-changed", "preparing", "take-1"]]);
+  assert.deepEqual(invocations, [
+    ["dictation-lifecycle-state-changed", "preparing", "take-1", false],
+    ["dictation-lifecycle-state-changed", "recording", "take-1", true],
+  ]);
 });
 
 test("the agent window's bridges reach their channels and strip the Electron event", async () => {
@@ -255,8 +293,12 @@ test("cloud reasoning cancellation is forwarded to the main process", () => {
   const { api, sends } = loadPreloadApi();
 
   api.cancelCloudReason();
+  api.cancelCloudReason("note-a");
 
-  assert.deepEqual(sends, [["cloud-reason-cancel"]]);
+  assert.deepEqual(sends, [
+    ["cloud-reason-cancel", undefined],
+    ["cloud-reason-cancel", "note-a"],
+  ]);
 });
 
 test("enterprise reasoning cancellation is forwarded to the main process", () => {
@@ -264,7 +306,12 @@ test("enterprise reasoning cancellation is forwarded to the main process", () =>
 
   api.cancelEnterpriseReasoning();
 
-  assert.deepEqual(sends, [["enterprise-reasoning-cancel"]]);
+  api.cancelEnterpriseReasoning("note-b");
+
+  assert.deepEqual(sends, [
+    ["enterprise-reasoning-cancel"],
+    ["enterprise-reasoning-cancel", "note-b"],
+  ]);
 });
 
 test("cloud transcription cancellation is forwarded to the main process", () => {
@@ -355,5 +402,15 @@ test("private-space workspace calls reach their channels", async () => {
     ["copy-note-to-space", 7, 3, 12],
     ["copy-note-to-space", 7, 3, undefined],
     ["relocate-private-space", "w2", null, "account-a"],
+  ]);
+});
+
+test("personal Stripe portal forwards the captured credential generation", async () => {
+  const { api, invocations } = loadPreloadApi();
+  await api.cloudBillingPortal(7);
+  await api.cloudBillingPortal();
+  assert.deepEqual(invocations, [
+    ["cloud-billing-portal", 7],
+    ["cloud-billing-portal", undefined],
   ]);
 });

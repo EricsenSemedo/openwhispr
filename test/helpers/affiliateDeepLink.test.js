@@ -4,8 +4,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const os = require("node:os");
+const { readSource } = require("./harness/sourceText");
 
-const source = fs.readFileSync(path.join(__dirname, "../../main.js"), "utf8");
+const source = readSource("main.js");
 function loadMain(t, platform, argv = [], { enabled = true } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "affiliate-launch-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -57,7 +58,11 @@ function loadMain(t, platform, argv = [], { enabled = true } = {}) {
     handleEnterpriseAudioLink: () => false,
     isNoteDeepLink: () => false,
   });
-  for (const name of ["flushPendingAffiliateDeepLink", "handleAffiliateDeepLink"]) {
+  for (const name of [
+    "flushPendingAffiliateDeepLink",
+    "handleAffiliateDeepLink",
+    "canResumeStartupLink",
+  ]) {
     const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
     if (start !== -1)
       vm.runInContext(source.slice(start, source.indexOf("\n}\n", start) + 2), context);
@@ -181,4 +186,22 @@ test("multiple cold creator links retain the latest valid arrival", async (t) =>
   await main.start();
   assert.equal(main.candidate()?.clickId, "second");
   assert.equal(main.calls.filter((call) => call === "affiliate-link").length, 1);
+});
+
+test("a repair resumes an enabled affiliate link once and rejects malformed arrivals", async (t) => {
+  const link = "openwhispr://affiliate?dub_id=click";
+  const { canResumeStartupLink } = loadMain(t, "win32").context;
+  assert.equal(canResumeStartupLink("openwhispr://affiliate?dub_id=!"), false);
+  assert.equal(
+    loadMain(t, "win32", [], { enabled: false }).context.canResumeStartupLink(link),
+    false
+  );
+  const args = require("../../src/helpers/windowsSandboxStartup").relaunchArgsAfterRepair({
+    argv: ["app", link],
+    protocol: "openwhispr",
+    canResumeLink: canResumeStartupLink,
+  });
+  const restarted = loadMain(t, "win32", ["app", ...args]);
+  await restarted.start();
+  assert.equal(restarted.calls.filter((event) => event === "affiliate-link").length, 1);
 });

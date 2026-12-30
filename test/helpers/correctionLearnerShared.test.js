@@ -1,5 +1,7 @@
 const { withDevicePolicy } = require("./harness/devicePolicy");
+const { createSessionOwners } = require("./harness/sessionOwners");
 const test = require("node:test");
+const { disposeIpcServices } = require("./harness/ipcServices");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
 const fs = require("node:fs");
@@ -17,6 +19,7 @@ const { createRendererServer, installBrowserGlobals } = require("../lib/renderer
 const handlersModulePath = require.resolve("../../src/helpers/ipcHandlers");
 const originalLoad = Module._load;
 const handlers = new Map();
+const sessionOwners = createSessionOwners();
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), "openwhispr-dictionary-hints-"));
 let tokenState = { token: null, generation: 0 };
 
@@ -30,11 +33,18 @@ const electronStub = {
     requestSingleInstanceLock: () => true,
   },
   ipcMain: {
-    handle: (channel, fn) => handlers.set(channel, fn),
+    handle: (channel, fn) =>
+      handlers.set(
+        channel,
+        sessionOwners.trusting(channel, fn, () => tokenState.token)
+      ),
     on: () => {},
     removeHandler: () => {},
   },
-  net: { fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }) },
+  net: {
+    fetch: async (url, init) =>
+      sessionOwners.answer(url, init) ?? { ok: true, status: 200, json: async () => ({}) },
+  },
   BrowserWindow: class BrowserWindow {
     static getAllWindows() {
       return [];
@@ -103,6 +113,7 @@ test.before(() => {
 });
 
 test.after(() => {
+  disposeIpcServices(target);
   Module._load = originalLoad;
   fs.rmSync(userData, { recursive: true, force: true });
 });
@@ -201,6 +212,7 @@ function setupOrukeet(t, accountId = "first-account") {
       windowManager: { retireMeetingNotificationScope() {}, showDictationPanel() {} },
     })
   );
+  t.after(() => disposeIpcServices(ipc));
   return {
     ipc,
     databaseManager,

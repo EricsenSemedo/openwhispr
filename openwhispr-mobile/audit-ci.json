@@ -5,10 +5,17 @@
   "extra-args": ["--package-lock-only", "--ignore-scripts"],
   "allowlist": [
     {
-      "GHSA-qr28-fpjm-wq7f": {
+      "GHSA-42h4-gpjh-8xhf": {
         "active": true,
-        "expiry": "2026-12-13T00:00:00Z",
-        "notes": "decode-uri-component 0.2.2 carries the single-pass UTF-8 decoder from upstream 0.5.1 (58ed85f5adc7cfaee5e49e4d52b067f172d0bcb6), backported with patch-package while preserving the CommonJS/plus-sign API required by Expo Router's query-string 7. Upgrading directly to 0.5.1 would change its module/API contract. CI and postinstall run test:security against every locked decoder, including malformed-input timeout regressions. npm audit cannot detect this patch. Remove the patch and exception when the Expo dependency chain accepts a fixed decoder (npm audit names expo-router 58.0.31, part of the Expo SDK 58 upgrade); review by 2026-12-13."
+        "expiry": "2027-01-23T00:00:00Z",
+        "notes": "domutils <=4.0.2 removeSubsets() CPU usage; reached only via lucide-react-native > react-native-svg (15.16.x pins css-select ^5.1.0 -> domutils ^3.0.1, no upstream fix available). react-native-svg only runs CSS selectors on static bundled SVG icons, never untrusted deeply nested HTML/XML documents. Remove once react-native-svg updates css-select; review by 2027-01-23."
+      }
+    },
+    {
+      "GHSA-67qx-9g9r-35qr": {
+        "active": true,
+        "expiry": "2027-01-23T00:00:00Z",
+        "notes": "domutils <=4.0.2 getFeed() RSS/Atom media amplification; reached only via lucide-react-native > react-native-svg (15.16.x pins css-select ^5.1.0 -> domutils ^3.0.1, no upstream fix available). Neither react-native-svg nor the mobile app calls getFeed() or parses RSS/Atom feeds. Remove once react-native-svg updates css-select; review by 2027-01-23."
       }
     }
   ]

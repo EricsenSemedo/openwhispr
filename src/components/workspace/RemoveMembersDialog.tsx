@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  canChangeWipeChoice,
   needsTransfer,
   ownerCandidates,
   type MemberRemovalEvent,
@@ -20,6 +21,7 @@ import { isolate } from "../../utils/bidiIsolate";
 import { cn } from "../lib/utils";
 import { ChevronsUpDown } from "../icons";
 import MemberAvatar from "../MemberAvatar";
+import { Checkbox } from "../ui/checkbox";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -58,6 +60,7 @@ export function RemoveMembersDialog({
   const runningRef = useRef(false);
   const pickerLabelId = useId();
   const pickerValueId = useId();
+  const wipeHintId = useId();
   // The state moves a refused pick back to you, but the error still names who was refused.
   const [refusedOwnerName, setRefusedOwnerName] = useState("");
 
@@ -70,12 +73,23 @@ export function RemoveMembersDialog({
   useEffect(() => {
     if (!checking) return;
     let cancelled = false;
-    WorkspacesService.previewMemberRemoval(workspace.id, JSON.parse(subjectIds) as string[]).then(
+    const userIds = JSON.parse(subjectIds) as string[];
+    WorkspacesService.previewMemberRemoval(workspace.id, userIds).then(
       (preview: Partial<MemberRemovalPreview> | undefined) => {
         if (cancelled) return;
         // The reply reaches here unchecked; one without a member list reads as a failed preview.
         const owners: unknown = preview?.members;
-        dispatch(Array.isArray(owners) ? { type: "previewed", owners } : { type: "previewFailed" });
+        const gone = preview?.already_removed;
+        const anyRemaining = !Array.isArray(gone) || userIds.some((id) => !gone.includes(id));
+        dispatch(
+          Array.isArray(owners)
+            ? {
+                type: "previewed",
+                owners,
+                canWipeDevices: preview?.can_wipe_devices === true && anyRemaining,
+              }
+            : { type: "previewFailed" }
+        );
       },
       (error: unknown) => {
         if (cancelled) return;
@@ -94,7 +108,7 @@ export function RemoveMembersDialog({
 
   if (state.kind === "closed") return null;
 
-  const { subjects, owners, transferTo, defaultOwnerId } = state;
+  const { subjects, owners, transferTo, defaultOwnerId, canWipeDevices, wipeDevices } = state;
   const count = subjects.length;
   // Isolated: the dialog and toasts take plain strings, where <bdi> can't go.
   const workspaceName = isolate(workspace.name);
@@ -160,6 +174,7 @@ export function RemoveMembersDialog({
       const result = await removeMembers(workspace.id, {
         userIds: subjects.map((subject) => subject.user_id),
         ...(transferring && transferTo ? { transferTo } : {}),
+        wipeDevices: canWipeDevices && wipeDevices,
       });
       toast(doneToast(result, ownerName));
       dispatch({ type: "succeeded" });
@@ -297,16 +312,16 @@ export function RemoveMembersDialog({
       onDismiss={() => dispatch({ type: "dismiss" })}
     >
       {ownerKept ? (
-        <p className="text-center text-sm text-muted-foreground">
+        <p className="text-center text-sm text-secondary">
           {t("workspaces.removeMembers.cannotRemoveOwner")}
         </p>
       ) : null}
       {transferring ? (
         // The note, the label and the picker sit on one inset card, as the design draws them.
-        <div className="flex flex-col gap-3 rounded-xl bg-surface-1 p-3 ring-1 ring-inset ring-black/[0.06] dark:bg-surface-window dark:ring-0">
-          <p className="text-sm text-muted-foreground">{ownerNote}</p>
+        <div className="flex flex-col gap-3 rounded-xl bg-surface-secondary p-3 ring-1 ring-inset ring-border-default dark:ring-0">
+          <p className="text-sm text-secondary">{ownerNote}</p>
           <div className="flex flex-col gap-2">
-            <span id={pickerLabelId} className="text-sm font-medium text-muted-foreground">
+            <span id={pickerLabelId} className="text-sm font-medium text-secondary">
               {t("workspaces.removeMembers.transferLabel")}
             </span>
             <DropdownMenu>
@@ -316,7 +331,7 @@ export function RemoveMembersDialog({
                 disabled={busy || managedRefusal}
                 className={cn(
                   PICKER_TRIGGER,
-                  "bg-black/[0.04] dark:bg-surface-1 dark:hover:bg-surface-2"
+                  "bg-text-primary/4 dark:bg-surface-tertiary dark:hover:bg-text-primary/15"
                 )}
               >
                 {newOwner ? (
@@ -330,10 +345,7 @@ export function RemoveMembersDialog({
                 <span id={pickerValueId} className="min-w-0 flex-1 truncate text-start">
                   {newOwner ? ownerLabel(newOwner) : ""}
                 </span>
-                <ChevronsUpDown
-                  className="size-4 shrink-0 text-muted-foreground"
-                  aria-hidden="true"
-                />
+                <ChevronsUpDown className="size-4 shrink-0 text-secondary" aria-hidden="true" />
               </DropdownMenuTrigger>
               {/* Opens upward, over the title, and never flips: below the picker sit the dialog's
                   buttons, so the second click of a double-click would land on Reassign and
@@ -361,7 +373,7 @@ export function RemoveMembersDialog({
                     <div className="min-w-0">
                       <p className="truncate text-sm">{ownerLabel(member)}</p>
                       {member.name ? (
-                        <p className="truncate text-xs text-muted-foreground">
+                        <p className="truncate text-xs text-secondary">
                           <bdi dir="ltr">{member.email}</bdi>
                         </p>
                       ) : null}
@@ -374,7 +386,7 @@ export function RemoveMembersDialog({
           {/* A member reaches only the teamspaces they belong to, which the design doesn't draw;
               it stays because some notes then stay where they are. */}
           {newOwner?.role === "member" ? (
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs text-secondary">
               {t("workspaces.removeMembers.transferBodyLimited", {
                 name: isolate(memberName(newOwner)),
               })}
@@ -382,8 +394,23 @@ export function RemoveMembersDialog({
           ) : null}
         </div>
       ) : null}
+      {checking || canWipeDevices ? (
+        <div className={cn("flex flex-col gap-1", checking && "invisible")}>
+          <Checkbox
+            checked={wipeDevices}
+            disabled={!canChangeWipeChoice(state)}
+            describedBy={wipeHintId}
+            onChange={(wipe) => dispatch({ type: "setWipeDevices", wipeDevices: wipe })}
+          >
+            {t("workspaces.removeMembers.wipeDevices")}
+          </Checkbox>
+          <p id={wipeHintId} className="ps-7 text-xs text-secondary">
+            {t("workspaces.removeMembers.wipeDevicesHint")}
+          </p>
+        </div>
+      ) : null}
       {managedSubjects.length > 1 ? (
-        <ul className="max-h-24 overflow-y-auto text-xs text-muted-foreground">
+        <ul className="max-h-24 overflow-y-auto text-xs text-secondary">
           {managedSubjects.map((subject) => (
             <li key={subject.user_id} className="truncate">
               {isolate(memberName(subject))}

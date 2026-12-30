@@ -6,10 +6,22 @@ const { promisify } = require("node:util");
 const debugLogger = require("./debugLogger");
 const { isValidPolicyShape } = require("./policyValidation");
 const { registryData } = require("../models/registryData.js");
+const { windowsPowerShellEnv } = require("./windowsPowerShell");
 
 const execute = promisify(execFile);
-const DEVICE_KEYS = ["Policy", "RequireSignIn", "DisableMeetingRecording"];
-const BOOLEAN_DEVICE_KEYS = ["RequireSignIn", "DisableMeetingRecording"];
+const DEVICE_KEYS = [
+  "Policy",
+  "RequireSignIn",
+  "AuditLogPath",
+  "WipeLocalDataOnLaunch",
+  "WipeLocalDataIncludesModels",
+  "DisableMeetingRecording",
+];
+const BOOLEAN_DEVICE_KEYS = [
+  "RequireSignIn",
+  "WipeLocalDataIncludesModels",
+  "DisableMeetingRecording",
+];
 const MAX_POLICY_BYTES = 1024 * 1024;
 const MODES = ["openwhispr", "providers", "local", "self-hosted", "enterprise"];
 const FOCUS_REFRESH_THROTTLE_MS = 30 * 1000;
@@ -34,10 +46,11 @@ function defaultDevicePolicy() {
       allowedModes: [...MODES],
       allowedByokProviders: [
         ...registryData.cloudProviders.map((provider) => provider.id),
+        "assemblyai",
         "openrouter",
         "custom",
       ],
-      allowedEnterpriseProviders: ["bedrock", "azure", "vertex"],
+      allowedEnterpriseProviders: ["bedrock", "azure", "vertex", "anthropic"],
     },
     features: {
       agentEnabled: true,
@@ -70,8 +83,8 @@ const ABSENT_SNAPSHOT = {
   requireSignIn: false,
   localOnly: false,
 };
-// A deployment a reader found and this build rejects (a wrong type or
-// shape), as opposed to a reader that couldn't read one.
+// A deployment a reader found and this build rejects (a wrong shape), as
+// opposed to a reader that couldn't read one.
 const invalidDeployment = (message) =>
   Object.assign(new Error(message), { code: "DEVICE_POLICY_INVALID" });
 const INVALID_SNAPSHOT = {
@@ -90,15 +103,25 @@ function normalizeDeviceValues(input) {
   const values = Object.fromEntries(
     DEVICE_KEYS.filter((key) => Object.hasOwn(input, key)).map((key) => [key, input[key]])
   );
-  if (
-    Object.keys(values).length === 0 ||
-    (Object.keys(values).length === 1 && values.DisableMeetingRecording === false)
-  ) {
-    return ABSENT_SNAPSHOT;
+  // A blank token asks for no wipe: clearing the value is how IT may retire one.
+  if (typeof values.WipeLocalDataOnLaunch === "string" && !values.WipeLocalDataOnLaunch.trim()) {
+    delete values.WipeLocalDataOnLaunch;
+  }
+  const isInertKey = (key) =>
+    (key === "DisableMeetingRecording" && values[key] === false) ||
+    (key === "WipeLocalDataIncludesModels" && typeof values[key] === "boolean");
+  if (Object.keys(values).every(isInertKey)) {
+    return values.WipeLocalDataIncludesModels === true
+      ? { ...ABSENT_SNAPSHOT, wipeLocalDataIncludesModels: true }
+      : ABSENT_SNAPSHOT;
   }
   for (const key of BOOLEAN_DEVICE_KEYS) {
     if (values[key] !== undefined && typeof values[key] !== "boolean")
       throw new Error("Invalid device boolean");
+  }
+  for (const key of ["AuditLogPath", "WipeLocalDataOnLaunch"]) {
+    if (values[key] !== undefined && (typeof values[key] !== "string" || !values[key].trim()))
+      throw new Error("Invalid device string");
   }
   const hasPolicy = Object.hasOwn(values, "Policy");
   let policy = defaultDevicePolicy();
@@ -121,13 +144,33 @@ function normalizeDeviceValues(input) {
     policy,
     requireSignIn: values.RequireSignIn ?? hasPolicy,
     localOnly: values.RequireSignIn === false,
+    // Where the meeting audit log is written (meetingAuditLog.js).
+    auditLogPath: values.AuditLogPath ?? null,
+    // Offboarding wipe token and whether to delete models (localDataWipe.js).
+    wipeLocalDataOnLaunch: values.WipeLocalDataOnLaunch ?? null,
+    wipeLocalDataIncludesModels: values.WipeLocalDataIncludesModels ?? false,
   };
+}
+
+function deviceSnapshot(values) {
+  try {
+    return normalizeDeviceValues(values);
+  } catch {
+    // The refusals an invalid policy causes still go to IT's audit folder.
+    const auditLogPath = values?.AuditLogPath;
+    return typeof auditLogPath === "string" && auditLogPath.trim()
+      ? { ...INVALID_SNAPSHOT, auditLogPath }
+      : INVALID_SNAPSHOT;
+  }
 }
 
 async function readTrustedJson(filePath, { fileSystem = fs.promises, ownerId = 0 } = {}) {
   let handle;
   try {
-    handle = await fileSystem.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    handle = await fileSystem.open(
+      filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)
+    );
     const stat = await handle.stat();
     if (
       !stat.isFile() ||
@@ -156,7 +199,7 @@ async function readLinuxValues({
 } = {}) {
   try {
     const stat = await fileSystem.lstat(directory);
-    const parent = await fileSystem.stat(path.dirname(directory));
+    const parent = await fileSystem.stat(path.posix.dirname(directory));
     if (
       !stat.isDirectory() ||
       stat.isSymbolicLink() ||
@@ -171,13 +214,19 @@ async function readLinuxValues({
     throw error;
   }
   const [policy, device] = await Promise.all([
-    readTrustedJson(path.join(directory, "policy.json"), { fileSystem, ownerId }),
-    readTrustedJson(path.join(directory, "device.json"), { fileSystem, ownerId }),
+    readTrustedJson(path.posix.join(directory, "policy.json"), { fileSystem, ownerId }),
+    readTrustedJson(path.posix.join(directory, "device.json"), { fileSystem, ownerId }),
   ]);
-  if (device !== undefined && (!isPlainObject(device) || Object.hasOwn(device, "Policy"))) {
+  if (device !== undefined && !isPlainObject(device)) {
     throw invalidDeployment("Invalid Linux device settings");
   }
-  return { ...device, ...(policy === undefined ? {} : { Policy: JSON.stringify(policy) }) };
+  return {
+    ...device,
+    ...(policy === undefined ? {} : { Policy: JSON.stringify(policy) }),
+    // Policy belongs in policy.json. One in device.json is kept as null, which
+    // normalizeDeviceValues refuses, so the deployment is invalid but keeps its AuditLogPath.
+    ...(device && Object.hasOwn(device, "Policy") && { Policy: null }),
+  };
 }
 
 function runRegistryTool(run, args) {
@@ -200,14 +249,16 @@ const REGISTRY_STRING = /^"((?:[^"\\]|\\.)*)"$/;
 const unescapeRegistryString = (value) => value.replace(/\\(.)/g, "$1");
 
 // A device value from either reader: REG_SZ for text, a 0 or 1 REG_DWORD for
-// a switch. Value names are case-insensitive in the registry.
+// a switch. Value names are case-insensitive in the registry. A value of
+// another type is kept as null, which normalizeDeviceValues refuses, so the
+// deployment is invalid but keeps its AuditLogPath.
 function addRegistryValue(values, rawName, type, data) {
   const name = DEVICE_KEYS.find((key) => key.toLowerCase() === rawName.toLowerCase());
   if (!name) return;
   const boolean = BOOLEAN_DEVICE_KEYS.includes(name);
   if (boolean ? type !== "dword" || (data !== 0 && data !== 1) : type !== "string")
-    throw invalidDeployment("Invalid registry value type");
-  values[name] = boolean ? data === 1 : data;
+    values[name] = null;
+  else values[name] = boolean ? data === 1 : data;
 }
 
 // A REG_EXPAND_SZ export, hex(2): UTF-16LE bytes, expanded as Windows would
@@ -284,6 +335,7 @@ async function readRegistryWithPowerShell(run) {
     await run(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], {
       timeout: READER_TIMEOUT_MS * 2,
       windowsHide: true,
+      env: windowsPowerShellEnv(),
     });
     return JSON.parse((await fs.promises.readFile(file, "utf8")).replace(/^\uFEFF/, ""));
   } finally {
@@ -331,11 +383,11 @@ async function hasPolicyEvidence({
   const preferences = `${MACOS_PREFERENCES_DOMAIN}.plist`;
   const files =
     platform === "linux"
-      ? ["policy.json", "device.json"].map((name) => path.join(LINUX_POLICY_DIRECTORY, name))
+      ? ["policy.json", "device.json"].map((name) => path.posix.join(LINUX_POLICY_DIRECTORY, name))
       : platform === "darwin"
         ? [
-            path.join("/Library/Managed Preferences", preferences),
-            path.join("/Library/Managed Preferences", os.userInfo().username, preferences),
+            path.posix.join("/Library/Managed Preferences", preferences),
+            path.posix.join("/Library/Managed Preferences", os.userInfo().username, preferences),
           ]
         : [];
   const found = await Promise.all(
@@ -381,7 +433,7 @@ function createManagedDevicePolicy({
     if (platform !== "linux" && platform !== "darwin") return;
     const parent = platform === "linux" ? "/etc" : "/Library";
     const name = platform === "linux" ? "openwhispr" : "Managed Preferences";
-    for (const directory of [parent, path.join(parent, name)]) {
+    for (const directory of [parent, path.posix.join(parent, name)]) {
       if (watchers.has(directory)) continue;
       try {
         const watcher = fs.watch(
@@ -436,11 +488,7 @@ function createManagedDevicePolicy({
       );
       return ABSENT_SNAPSHOT;
     }
-    try {
-      return normalizeDeviceValues(values);
-    } catch {
-      return INVALID_SNAPSHOT;
-    }
+    return deviceSnapshot(values);
   }
   function refresh() {
     reading ??= (async () => {
@@ -498,6 +546,7 @@ function createManagedDevicePolicy({
 module.exports = {
   createManagedDevicePolicy,
   defaultDevicePolicy,
+  deviceSnapshot,
   hasPolicyEvidence,
   normalizeDeviceValues,
   readDeviceValues,

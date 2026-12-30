@@ -1,22 +1,30 @@
 // Drives the real IPC handlers and the real mirror against a temp directory.
 // Most cases use an in-memory stand-in; deletion-result coverage also runs the
 // real SQLite database so tombstones and relocated rows follow production rules.
+const { createSessionOwners } = require("./harness/sessionOwners");
+const { withDevicePolicy } = require("./harness/devicePolicy");
+const { readSource } = require("./harness/sourceText");
 const test = require("node:test");
+const { disposeIpcServices } = require("./harness/ipcServices");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
 
+const { createQuitSave, SAVE_LIMIT_MS } = require("../../src/helpers/quitSave");
+
 const handlersModulePath = require.resolve("../../src/helpers/ipcHandlers");
 const originalLoad = Module._load;
 const handlers = new Map();
+const sessionOwners = createSessionOwners();
 const openedPaths = [];
 const tokenState = { token: "test-token", generation: 1 };
+const userData = fs.mkdtempSync(path.join(os.tmpdir(), "openwhispr-note-files-scope-"));
 
 const electronStub = {
   app: {
-    getPath: () => os.tmpdir(),
+    getPath: () => userData,
     getName: () => "test",
     getVersion: () => "0.0.0",
     isPackaged: false,
@@ -24,11 +32,18 @@ const electronStub = {
     requestSingleInstanceLock: () => true,
   },
   ipcMain: {
-    handle: (channel, handler) => handlers.set(channel, handler),
+    handle: (channel, handler) =>
+      handlers.set(
+        channel,
+        sessionOwners.trusting(channel, handler, () => tokenState.token)
+      ),
     on: () => {},
     removeHandler: () => {},
   },
-  net: { fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }) },
+  net: {
+    fetch: async (url, init) =>
+      sessionOwners.answer(url, init) ?? { ok: true, status: 200, json: async () => ({}) },
+  },
   BrowserWindow: class BrowserWindow {
     static getAllWindows() {
       return [];
@@ -58,19 +73,14 @@ const electronStub = {
 
 Module._load = function loadWithElectronStub(request, parent, isMain) {
   if (request === "electron") return electronStub;
+  if (parent?.filename === handlersModulePath && request === "./annotateDelivery") {
+    return { annotateTempDirs: () => [path.join(userData, "openwhispr-annotate")] };
+  }
   if (parent?.filename === handlersModulePath && request === "./tokenStore") {
     return {
       get: () => tokenState.token,
       getState: () => ({ ...tokenState }),
       subscribe: () => () => {},
-    };
-  }
-  if (parent?.filename === handlersModulePath && request === "./accountScopeBinding") {
-    return {
-      ...originalLoad.call(this, request, parent, isMain),
-      read: () => null,
-      persist: () => {},
-      clear: () => {},
     };
   }
   if (request === "./debugLogger" || request === "../helpers/debugLogger") {
@@ -110,6 +120,8 @@ function makeDatabase() {
     ].map((note) => ({ deleted_at: null, account_id: null, ...note })),
     workspaceNames: { "w-acme-1111": "Acme", "w-beta-2222": "Beta" },
     outOfScopeNoteIds: new Set(),
+    speakerMappings: new Map(),
+    pendingAccountRepairNoteIds: new Set(),
     mirrorFiles: new Map(),
   };
 
@@ -119,7 +131,25 @@ function makeDatabase() {
 
   return {
     state,
+    db: {
+      prepare: (query) => {
+        assert.equal(
+          query,
+          "SELECT speaker_id, display_name FROM speaker_mappings WHERE note_id = ?"
+        );
+        return { all: (noteId) => state.speakerMappings.get(noteId) ?? [] };
+      },
+      close: () => {},
+    },
     mergedNotes: [],
+    ensureAccountDefaultFolders: () => {},
+    takeAccountRepairNotes: () => {
+      const notes = state.notes.filter(
+        (note) => state.pendingAccountRepairNoteIds.has(note.id) && !note.deleted_at
+      );
+      state.pendingAccountRepairNoteIds.clear();
+      return notes;
+    },
     getMirrorContainers: () => ({
       spaces: state.spaces.filter((row) => !row.deleted_at),
       folders: state.folders.filter((row) => !row.deleted_at),
@@ -143,7 +173,7 @@ function makeDatabase() {
     getNotesForMirror: (ids) =>
       state.notes.filter((note) => ids.includes(note.id) && inScope(note)),
     getLegacyMirrorFolderNames: () => state.folders.map((row) => row.name),
-    getNotesForMirrorDeletion: (filter) =>
+    getNotesForMirrorDeletion: ({ remoteDeletionConfirmed: _confirmed, ...filter }) =>
       state.notes.filter(
         (note) =>
           inScope(note) && Object.entries(filter).every(([field, value]) => note[field] === value)
@@ -171,6 +201,8 @@ function makeDatabase() {
       return summaries;
     },
     getFolders: () => state.folders.filter((row) => !row.deleted_at),
+    // The stand-in's folders are all top-level.
+    getSubfolders: () => [],
     renameFolder: (id, name) => {
       folder(id).name = name;
       return { success: true, folder: folder(id) };
@@ -207,16 +239,31 @@ function makeDatabase() {
   };
 }
 
+let IPCHandlers;
 let target;
 let basePath;
 
 test.before(() => {
   delete require.cache[handlersModulePath];
-  const IPCHandlers = require(handlersModulePath);
-  const Ctor = IPCHandlers.default || IPCHandlers;
-  target = Object.create(Ctor.prototype);
+  const handlersModule = require(handlersModulePath);
+  IPCHandlers = handlersModule.default || handlersModule;
+  target = Object.create(IPCHandlers.prototype);
+  // Device policy and outside any product request, as set-active-account-scope
+  // runs in the app, so it can ask the auth server whose bearer this is.
+  withDevicePolicy(target);
+  target._productRequestContext = new (require("node:async_hooks").AsyncLocalStorage)();
   target._buildSpeakerMappings = () => ({});
-  Ctor.prototype.setupHandlers.call(
+  registerHandlers();
+});
+
+test.after(() => {
+  disposeIpcServices(target);
+  Module._load = originalLoad;
+  fs.rmSync(userData, { recursive: true, force: true });
+});
+
+function registerHandlers() {
+  IPCHandlers.prototype.setupHandlers.call(
     new Proxy(target, {
       get: (value, property) => (property in value ? value[property] : anything()),
       set: (value, property, next) => {
@@ -225,13 +272,10 @@ test.before(() => {
       },
     })
   );
-});
-
-test.after(() => {
-  Module._load = originalLoad;
-});
+}
 
 test.beforeEach(() => {
+  require("../../src/helpers/accountScopeBinding").clear();
   basePath = fs.mkdtempSync(path.join(os.tmpdir(), "openwhispr-note-files-ipc-"));
   target.databaseManager = makeDatabase();
   target._noteFilesSync = undefined;
@@ -256,6 +300,11 @@ test.afterEach(async () => {
 });
 
 const invoke = (channel, ...args) => handlers.get(channel)({ sender: {} }, ...args);
+
+// Lets promises and immediates run without settle()'s own flush of the queued notes.
+async function turns() {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+}
 
 // Everything the handlers schedule: setImmediate work, then the batches.
 async function settle() {
@@ -325,12 +374,284 @@ function useRealDatabase(t) {
 const legacyNote = (id, title, folder, body) =>
   `---\nid: ${id}\ntitle: ${title}\ntype: personal\nfolder: ${folder}\ncreated: x\nupdated: y\n---\n\n${body}`;
 
+function dictationStartupSender() {
+  // Each startup scenario represents a fresh app launch.
+  disposeIpcServices(target);
+  registerHandlers();
+  const sender = { mainFrame: {} };
+  target.windowManager = { mainWindow: { webContents: sender, isDestroyed: () => false } };
+  return sender;
+}
+
+function restoreMirror(sender, enabled, customPath = basePath) {
+  return handlers.get("note-files-set-enabled")(
+    { sender, senderFrame: sender.mainFrame },
+    enabled,
+    customPath,
+    { startup: true }
+  );
+}
+
+function controlPanelStartupSender() {
+  const sender = { mainFrame: {} };
+  target.windowManager.controlPanelWindow = {
+    webContents: sender,
+    isDestroyed: () => false,
+  };
+  return sender;
+}
+
+function unavailableMirrorPath(name) {
+  const volume = path.join(basePath, name);
+  fs.writeFileSync(volume, "");
+  return {
+    notesPath: path.join(volume, "notes"),
+    mount() {
+      fs.renameSync(volume, `${volume}-before-mount`);
+      fs.mkdirSync(volume);
+    },
+  };
+}
+
+test("only dictation can restore the mirror and backfill a missed note and transcript", async () => {
+  const dictation = dictationStartupSender();
+  const controlPanel = controlPanelStartupSender();
+  const notification = { mainFrame: {} };
+  target.databaseManager.state.notes[0].transcript = JSON.stringify([
+    { speaker: "SPEAKER_00", text: "missed transcript", start: 0, end: 1 },
+  ]);
+
+  await restoreMirror(controlPanel, true);
+  await restoreMirror(notification, true);
+  await settle();
+  assert.deepEqual(allFiles(), []);
+
+  await restoreMirror(dictation, true);
+  await settle();
+  const files = allFiles().filter((file) => path.basename(file).startsWith("100-"));
+  assert.equal(files.length, 2);
+  assert(files.some((file) => fs.readFileSync(file, "utf8").includes("acme body")));
+  assert(files.some((file) => fs.readFileSync(file, "utf8").includes("missed transcript")));
+});
+
+test("reloading the dictation renderer does not reconcile the mirror again", async () => {
+  const dictation = dictationStartupSender();
+  const controlPanel = controlPanelStartupSender();
+  await restoreMirror(dictation, true);
+  await settle();
+  assert.equal(target.databaseManager.state.summaryReads, 1);
+
+  await restoreMirror(dictation, true);
+  await restoreMirror(controlPanel, true);
+  await settle();
+  assert.equal(target.databaseManager.state.summaryReads, 1);
+});
+
+for (const surface of ["dictation reload", "control panel"]) {
+  test(`${surface} recovers the active destination after it mounts`, async () => {
+    const dictation = dictationStartupSender();
+    const sender = surface === "control panel" ? controlPanelStartupSender() : dictation;
+    const destination = unavailableMirrorPath("mirror");
+    const stalePath = path.join(basePath, "stale");
+
+    assert.equal((await restoreMirror(dictation, true, destination.notesPath)).success, false);
+    assert.equal(target.databaseManager.state.summaryReads, undefined);
+    destination.mount();
+    assert.equal((await restoreMirror(sender, true, stalePath)).success, true);
+    await settle();
+
+    assert.equal(fs.existsSync(stalePath), false);
+    assert.match(fs.readFileSync(fileOf(100), "utf8"), /acme body/);
+    assert.equal(path.relative(destination.notesPath, fileOf(100)).startsWith(".."), false);
+  });
+}
+
+test("window recovery updates a file whose note changed while the destination was unavailable", async () => {
+  const dictation = dictationStartupSender();
+  const volume = path.join(basePath, "mirror");
+  const parkedVolume = path.join(basePath, "unmounted-mirror");
+  const destination = path.join(volume, "notes");
+  await target.noteFiles.enable(destination);
+  target.noteFiles.disable();
+  target._noteFilesSync = undefined;
+  fs.renameSync(volume, parkedVolume);
+  fs.writeFileSync(volume, "");
+
+  assert.equal((await restoreMirror(dictation, true, destination)).success, false);
+  const note = target.databaseManager.getNote(100);
+  note.content = "edited during the outage";
+  target.noteFiles.writeNote(note);
+  await settle();
+
+  fs.renameSync(volume, path.join(basePath, "before-mount"));
+  fs.renameSync(parkedVolume, volume);
+  assert.equal((await restoreMirror(dictation, true, destination)).success, true);
+  await settle();
+
+  assert.match(fs.readFileSync(fileOf(100), "utf8"), /edited during the outage/);
+});
+
+test("rebuilding reports an unavailable destination and succeeds after it mounts", async () => {
+  const dictation = dictationStartupSender();
+  const destination = unavailableMirrorPath("mirror");
+
+  await restoreMirror(dictation, true, destination.notesPath);
+  assert.equal((await invoke("note-files-rebuild")).success, false);
+  destination.mount();
+  assert.equal((await invoke("note-files-rebuild")).success, true);
+  await settle();
+
+  assert.match(fs.readFileSync(fileOf(100), "utf8"), /acme body/);
+});
+
+test("a failed startup retry cannot undo an explicit disable", async () => {
+  const dictation = dictationStartupSender();
+  const destination = unavailableMirrorPath("mirror");
+
+  await restoreMirror(dictation, true, destination.notesPath);
+  await invoke("note-files-set-enabled", false);
+  destination.mount();
+  await restoreMirror(dictation, true, destination.notesPath);
+  await settle();
+
+  assert.equal(fs.existsSync(destination.notesPath), false);
+});
+
+test("recovery uses a newer folder selection even if that selection first failed", async () => {
+  const dictation = dictationStartupSender();
+  const original = unavailableMirrorPath("original");
+  const replacement = unavailableMirrorPath("replacement");
+
+  await restoreMirror(dictation, true, original.notesPath);
+  assert.equal((await invoke("note-files-set-path", replacement.notesPath)).success, false);
+  original.mount();
+  replacement.mount();
+  await restoreMirror(dictation, true, original.notesPath);
+  await settle();
+
+  assert.equal(fs.existsSync(original.notesPath), false);
+  assert.equal(allFiles(replacement.notesPath).filter((file) => file.endsWith(".md")).length, 4);
+});
+
+test("a failed folder switch defers merged-note cleanup until the destination recovers", async () => {
+  const dictation = dictationStartupSender();
+  const replacement = unavailableMirrorPath("replacement");
+  const database = target.databaseManager;
+  await restoreMirror(dictation, true);
+  database.mergedNotes.push({ id: 201, title: "Dup", content: "dup body", note_type: "personal" });
+  const rebuild = invoke("note-files-rebuild");
+  assert.equal((await invoke("note-files-set-path", replacement.notesPath)).success, false);
+  await rebuild;
+  await settle();
+  assert.deepEqual(
+    database.mergedNotes.map((note) => note.id),
+    [201]
+  );
+
+  replacement.mount();
+  const legacyDir = path.join(replacement.notesPath, "General");
+  const duplicateFile = path.join(legacyDir, "201-dup.md");
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(duplicateFile, legacyNote(201, "Dup", "General", "dup body"));
+  assert.equal((await restoreMirror(dictation, true, basePath)).success, true);
+  await settle();
+
+  assert.deepEqual(database.mergedNotes, []);
+  assert.equal(fs.existsSync(duplicateFile), false);
+});
+
+test("a delayed startup restore cannot undo an explicit disable", async () => {
+  const dictation = dictationStartupSender();
+  await invoke("note-files-set-enabled", false);
+
+  await restoreMirror(dictation, true);
+  target.noteFiles.writeNote(target.databaseManager.getNote(100));
+  await settle();
+  assert.deepEqual(allFiles(), []);
+});
+
+test("a folder selected before startup takes precedence over the saved folder", async () => {
+  const dictation = dictationStartupSender();
+  const oldPath = path.join(basePath, "old");
+  const newPath = path.join(basePath, "new");
+  await target.noteFiles.enable(newPath);
+  target.noteFiles.disable();
+  target._noteFilesSync = undefined;
+  target.databaseManager.getNote(100).content = "updated note body";
+
+  assert.equal((await invoke("note-files-set-path", newPath)).success, true);
+  await restoreMirror(dictation, true, oldPath);
+  await settle();
+
+  assert.equal(fs.existsSync(oldPath), false);
+  assert.equal(allFiles(newPath).filter((file) => file.endsWith(".md")).length, 4);
+  assert.match(fs.readFileSync(fileOf(100), "utf8"), /updated note body/);
+});
+
 test("same-named folders in different workspaces get separate directories", async () => {
   await enableMirror();
 
   assert.equal(relativeDir(fileOf(100)), "Workspaces/Acme/Teamspaces/Engineering/General");
   assert.equal(relativeDir(fileOf(101)), "Workspaces/Beta/Teamspaces/Engineering/General");
   assert.equal(relativeDir(fileOf(102)), "Private notes/General");
+});
+
+test("repaired inactive-account transcripts retain their speaker names", async (t) => {
+  const db = useRealDatabase(t);
+  if (!db) return;
+  db.setActiveAccountId("account-a");
+  const saved = db.saveNote("Repaired meeting", "Meeting notes", "meeting");
+  assert.equal(saved.success, true);
+  const noteId = saved.note.id;
+  db.updateNote(noteId, {
+    transcript: JSON.stringify([
+      { speaker: "SPEAKER_00", timestamp: 0, text: "The decision is recorded." },
+    ]),
+  });
+  db.setSpeakerMapping(noteId, "SPEAKER_00", null, "Dana");
+  db.pendingAccountRepairNoteIds.add(noteId);
+  db.setActiveAccountId("account-b");
+  assert.deepEqual(db.getSpeakerMappings(noteId), [], "the renderer cannot read another account");
+
+  await enableMirror();
+
+  const transcriptPath = allFiles().find(
+    (file) => path.basename(file).startsWith(`${noteId}-`) && file.endsWith("-transcript.md")
+  );
+  assert.ok(transcriptPath);
+  assert.match(fs.readFileSync(transcriptPath, "utf8"), /Dana/);
+  assert.match(fs.readFileSync(transcriptPath, "utf8"), /The decision is recorded/);
+  assert.equal(db.pendingAccountRepairNoteIds.size, 0);
+});
+
+test("account repairs wait for the saved destination and export after window recovery", async () => {
+  const dictation = dictationStartupSender();
+  const controlPanel = controlPanelStartupSender();
+  const destination = unavailableMirrorPath("repairs");
+  const { state } = target.databaseManager;
+  const note = state.notes[0];
+  note.transcript = JSON.stringify([
+    { speaker: "SPEAKER_00", timestamp: 0, text: "An inactive account's meeting." },
+  ]);
+  state.outOfScopeNoteIds.add(note.id);
+  state.speakerMappings.set(note.id, [{ speaker_id: "SPEAKER_00", display_name: "Dana" }]);
+  state.pendingAccountRepairNoteIds.add(note.id);
+
+  assert.equal((await restoreMirror(dictation, true, destination.notesPath)).success, false);
+  target._flushAccountRepairMirrors();
+  await settle();
+  assert.equal(state.pendingAccountRepairNoteIds.has(note.id), true);
+
+  destination.mount();
+  assert.equal((await restoreMirror(controlPanel, true, destination.notesPath)).success, true);
+  await settle();
+
+  const transcript = allFiles(destination.notesPath).find(
+    (file) => path.basename(file).startsWith(`${note.id}-`) && file.endsWith("-transcript.md")
+  );
+  assert.ok(transcript);
+  assert.match(fs.readFileSync(transcript, "utf8"), /Dana/);
+  assert.equal(state.pendingAccountRepairNoteIds.size, 0);
 });
 
 test("renaming a folder leaves another workspace's same-named folder where it is", async () => {
@@ -1012,6 +1333,7 @@ for (const channel of [
     }));
     db.activeAccountId = "account-a";
     if (channel === "delete-account-data") {
+      require("../../src/helpers/accountScopeBinding").persist("account-a", tokenState.token);
       for (const note of db.state.notes) note.account_id = "account-a";
     }
     const lastNote = db.state.notes.at(-1);
@@ -1019,6 +1341,9 @@ for (const channel of [
       { speaker: "SPEAKER_00", text: "spoken words", start: 0, end: 1 },
     ]);
     const mappings = { SPEAKER_00: "Alice" };
+    db.state.speakerMappings.set(lastNote.id, [
+      { speaker_id: "SPEAKER_00", display_name: "Alice" },
+    ]);
     target._buildSpeakerMappings = (id) =>
       db.state.notes.some((note) => note.id === id) ? mappings : {};
     const { formatMd } = require("../../src/helpers/transcriptFormatter");
@@ -1051,6 +1376,7 @@ for (const channel of [
     db.deleteAccountData = () => ({
       deletedNoteIds: removeFolder().noteIds,
       deletedTranscriptionIds: [],
+      relocatedNotes: [],
     });
     db.deleteFolder = removeFolder;
     db.hardDeleteFolder = removeFolder;
@@ -1061,9 +1387,10 @@ for (const channel of [
       return { ...result, deletedNoteIds: result.noteIds };
     };
     await invoke("note-files-set-enabled", true, basePath, { skipRebuild: true });
-    if (channel === "delete-account-data")
-      await invoke(channel, "account-a", tokenState.generation);
-    else
+    if (channel === "delete-account-data") {
+      const result = await invoke(channel, "account-a", tokenState.generation);
+      assert.equal(result.success, true, result.error);
+    } else
       await invoke(channel, channel.includes("note") ? 51 : channel === "db-purge-space" ? 2 : 10);
     await settle();
     assert.equal(fs.existsSync(oldFile), false);
@@ -1104,9 +1431,61 @@ for (const transition of ["account switch", "scope sign-out", "token sign-out"])
   });
 }
 
-for (const mode of ["normal", "update", "held delete"]) {
+const QUIT_NULLS = [
+  "registryLoader",
+  "disposeRegistryIpc",
+  "wakeRewarmTimer",
+  "whisperManager",
+  "authBridgeServer",
+  "cliBridge",
+  "hotkeyManager",
+  "globeKeyManager",
+  "windowsKeyManager",
+  "linuxKeyManager",
+  "meetingDetectionEngine",
+  "googleCalendarManager",
+  "microsoftCalendarManager",
+  "appleCalendarManager",
+  "calendarReminderScheduler",
+  "audioTapManager",
+  "linuxPortalAudioManager",
+  "windowsLoopbackAudioManager",
+  "meetingAecManager",
+  "textEditMonitor",
+  "managedDevicePolicy",
+  "localAsrRuntime",
+];
+
+function mockQuitRequire(closeMediaPlayer) {
+  return (name) => {
+    assert.equal(name, "./src/helpers/mediaPlayer", "unexpected shutdown dependency");
+    return { close: closeMediaPlayer };
+  };
+}
+
+// main.js's own wiring, over the page a test gives its windowManager.
+function quitSaveFor(context, response) {
+  return createQuitSave({
+    getPage: () => context.windowManager?.controlPanelWindow ?? null,
+    canSave: () => true,
+    showMessageBox: async () => ({ response }),
+    t: (key) => key,
+    onStay: () => {},
+  });
+}
+
+const QUIT_HOOKS = {
+  "held delete": "commitHeldSpaceDeletes",
+  "unsaved note edit": "savePendingNoteEdits",
+  "live transcript": "saveLiveTranscript",
+};
+
+for (const mode of ["normal", "update", ...Object.keys(QUIT_HOOKS)]) {
   const updating = mode === "update";
-  test(`${mode} quit synchronously drains queued and deferred note writes once`, async () => {
+  const quitHook = QUIT_HOOKS[mode];
+  // Every quit, an update's included, also ends a live meeting as app-quit in
+  // the audit log while its windows are still open.
+  test(`${mode} quit synchronously drains queued and deferred note writes once and closes the audit session`, async (t) => {
     await enableMirror();
     await invoke("db-upsert-note-from-cloud", { id: 100, content: "body at quit" });
     const db = target.databaseManager;
@@ -1117,96 +1496,326 @@ for (const mode of ["normal", "update", "held delete"]) {
       return record(...args);
     };
     target.noteFiles.writeNote({ ...db.getNote(101), content: "local body at quit" });
-    const source = fs.readFileSync(path.join(__dirname, "../../main.js"), "utf8");
+    const source = readSource("main.js");
     const listener = source.slice(
       source.indexOf("  let isShuttingDown = false;"),
       source.indexOf("\n}\n\nfunction performSyncTeardown")
     );
     const teardown = source.slice(source.indexOf("function performSyncTeardown()"));
     const callbacks = new Map();
+    // Everything the shutdown does, in order, beside the held save.
+    const order = [];
     let prevented = false;
     let exited = false;
     let bodyAtExit;
+    let auditCloses = 0;
+    let saved = false;
+    let releaseSave;
+    const saveHeld = new Promise((resolve) => {
+      releaseSave = resolve;
+    });
+    // A quit left waiting by a failed assertion would hold up the next test's.
+    t.after(async () => {
+      releaseSave();
+      await turns();
+    });
+    const closeMediaPlayer = t.mock.fn(() => order.push("teardown"));
+    const flushNoteFiles = target._noteFilesSync.flushSync;
+    t.mock.method(target._noteFilesSync, "flushSync", () => {
+      order.push("drain");
+      flushNoteFiles();
+    });
     const context = {
+      require: mockQuitRequire(closeMediaPlayer),
       app: {
         on: (event, callback) => callbacks.set(event, callback),
+        quit: () => quit(),
         exit: () => {
+          order.push("exit");
           exited = true;
           bodyAtExit = fs.readFileSync(fileOf(103), "utf8");
         },
       },
       ipcHandlers: target,
-      sidecarRegistry: { shutdownAll: async () => {} },
+      sidecarRegistry: { shutdownAll: async () => order.push("sidecars") },
+      meetingAuditLog: {
+        closeOpenSession: async () => {
+          order.push("audit");
+          auditCloses++;
+        },
+      },
       updateManager: { isQuittingForUpdate: updating, cleanup: () => {} },
-      windowManager:
-        mode === "held delete"
-          ? {
-              controlPanelWindow: {
-                webContents: {
-                  executeJavaScript: async () => {
-                    await Promise.resolve();
-                    target.noteFiles.writeNote({
-                      ...db.getNote(103),
-                      content: "body from held delete",
-                    });
-                  },
-                },
+      windowManager: quitHook
+        ? {
+            controlPanelWindow: {
+              isVisible: () => true,
+              isMinimized: () => false,
+              webContents: {
+                isCrashed: () => false,
+                isLoadingMainFrame: () => false,
+                executeJavaScript: async (script) =>
+                  require("node:vm").runInNewContext(script, {
+                    window: {
+                      [quitHook]: async () => {
+                        if (saved) return;
+                        saved = true;
+                        await saveHeld;
+                        target.noteFiles.writeNote({
+                          ...db.getNote(103),
+                          content: `body from ${mode}`,
+                        });
+                        order.push("saved");
+                      },
+                    },
+                  }),
               },
-            }
-          : null,
+            },
+          }
+        : null,
       isLiveWindow: (window) => Boolean(window),
+      // A held save has to outlast the time limit's timer, so that one never fires here.
       setTimeout: (callback) => {
-        callback();
+        if (!quitHook) callback();
       },
       clearTimeout: () => {},
       globalShortcut: { unregisterAll: () => {} },
       clearPendingNoteDeepLink: () => {},
     };
-    for (const name of [
-      "registryLoader",
-      "disposeRegistryIpc",
-      "wakeRewarmTimer",
-      "authBridgeServer",
-      "cliBridge",
-      "hotkeyManager",
-      "globeKeyManager",
-      "windowsKeyManager",
-      "linuxKeyManager",
-      "meetingDetectionEngine",
-      "googleCalendarManager",
-      "microsoftCalendarManager",
-      "appleCalendarManager",
-      "calendarReminderScheduler",
-      "audioTapManager",
-      "linuxPortalAudioManager",
-      "windowsLoopbackAudioManager",
-      "meetingAecManager",
-      "textEditMonitor",
-      "managedDevicePolicy",
-      "localAsrRuntime",
-    ])
-      context[name] = null;
+    for (const name of QUIT_NULLS) context[name] = null;
     target._cleanupTextEditMonitor = () => {};
+    context.quitSave = quitSaveFor(context);
     require("node:vm").runInNewContext(`${listener}\n${teardown}`, context);
-    callbacks.get("before-quit")({
-      preventDefault: () => {
-        prevented = true;
-      },
-    });
+    const quit = () =>
+      callbacks.get("before-quit")({
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+    quit();
+    // An unsaved edit or transcript holds the shutdown back until it is stored.
+    const savesFirst = quitHook && mode !== "held delete";
+    if (savesFirst) {
+      await turns();
+      assert.deepEqual(order, [], "nothing is shut down before the save");
+      assert.doesNotMatch(fs.readFileSync(fileOf(100), "utf8"), /body at quit$/);
+      releaseSave();
+    }
+    if (quitHook) await turns();
+    // Read before settle(), which writes the queued notes itself.
     assert.match(fs.readFileSync(fileOf(100), "utf8"), /body at quit$/);
     assert.match(fs.readFileSync(fileOf(101), "utf8"), /local body at quit$/);
+    if (updating) assert.equal(auditCloses, 1);
     const recordsAtQuit = records;
     await settle();
+    if (quitHook && !savesFirst) {
+      assert.equal(exited, false, "the app waits for the save");
+      releaseSave();
+      await settle();
+    }
+    assert.equal(auditCloses, 1);
+    assert.equal(closeMediaPlayer.mock.callCount(), 1);
     assert.equal(
       records,
-      recordsAtQuit + (mode === "held delete" ? 1 : 0),
+      recordsAtQuit + (quitHook && !savesFirst ? 1 : 0),
       "scheduled immediates do not write twice after the drain"
     );
     assert.equal(prevented, !updating);
     assert.equal(exited, !updating);
-    if (mode === "held delete") assert.match(bodyAtExit, /body from held delete$/);
+    const shutdown = ["drain", "teardown", "sidecars", "audit"];
+    if (updating) assert.deepEqual(order.slice(0, 4), ["audit", "drain", "teardown", "sidecars"]);
+    else if (savesFirst) assert.deepEqual(order.slice(0, 5), ["saved", ...shutdown]);
+    else assert.deepEqual(order.slice(0, 4), shutdown);
+    if (!updating)
+      assert.deepEqual(order.slice(-2), ["drain", "exit"], "the last writes land first");
+    if (quitHook) assert.ok(bodyAtExit.endsWith(`body from ${mode}`));
   });
 }
+
+test("quit asks about a page that never answers, and a second quit meanwhile changes nothing", async (t) => {
+  const source = readSource("main.js");
+  const listener = source.slice(
+    source.indexOf("  let isShuttingDown = false;"),
+    source.indexOf("\n}\n\nfunction performSyncTeardown")
+  );
+  const teardown = source.slice(source.indexOf("function performSyncTeardown()"));
+  const callbacks = new Map();
+  const timers = [];
+  let exits = 0;
+  let prevented = 0;
+  const context = {
+    require: mockQuitRequire(t.mock.fn()),
+    app: {
+      on: (event, callback) => callbacks.set(event, callback),
+      quit: () => quit(),
+      exit: () => exits++,
+    },
+    ipcHandlers: {
+      _noteFilesSync: { flushSync: () => {} },
+      _cleanupTextEditMonitor: () => {},
+    },
+    sidecarRegistry: { shutdownAll: async () => {} },
+    meetingAuditLog: { closeOpenSession: async () => {} },
+    updateManager: { isQuittingForUpdate: false, cleanup: () => {} },
+    windowManager: {
+      controlPanelWindow: {
+        isVisible: () => true,
+        isMinimized: () => false,
+        webContents: {
+          isCrashed: () => false,
+          isLoadingMainFrame: () => false,
+          executeJavaScript: () => new Promise(() => {}),
+        },
+      },
+    },
+    isLiveWindow: (window) => Boolean(window),
+    setTimeout: (callback, ms) => timers.push({ callback, ms }),
+    clearTimeout: () => {},
+    globalShortcut: { unregisterAll: () => {} },
+    clearPendingNoteDeepLink: () => {},
+  };
+  for (const name of QUIT_NULLS) context[name] = null;
+  const pageLimits = [];
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) =>
+    ms === SAVE_LIMIT_MS ? pageLimits.push(callback) : realSetTimeout(callback, ms, ...args)
+  );
+  let asked = 0;
+  context.quitSave = createQuitSave({
+    getPage: () => context.windowManager.controlPanelWindow,
+    canSave: () => true,
+    showMessageBox: async () => {
+      asked++;
+      return { response: 1 };
+    },
+    t: (key) => key,
+    onStay: () => {},
+  });
+  require("node:vm").runInNewContext(`${listener}\n${teardown}`, context);
+  const quit = () => callbacks.get("before-quit")({ preventDefault: () => prevented++ });
+
+  quit();
+  await settle();
+  assert.equal(exits, 0);
+  // An unprevented quit would close the windows while the page is still saving.
+  quit();
+  assert.equal(prevented, 2);
+  pageLimits.shift()();
+  await settle();
+  assert.equal(asked, 1);
+  quit();
+  for (const { callback, ms } of timers) if (ms <= 1500) callback();
+  await settle();
+  assert.equal(exits, 0);
+  pageLimits.shift()();
+  await settle();
+  assert.equal(exits, 1);
+  assert.equal(asked, 1, "the user already chose to quit");
+});
+
+test("a quit whose shutdown fails can be quit again", () => {
+  const source = readSource("main.js");
+  const listener = source.slice(
+    source.indexOf("  let isShuttingDown = false;"),
+    source.indexOf("\n}\n\nfunction performSyncTeardown")
+  );
+  const callbacks = new Map();
+  let prevented = 0;
+  require("node:vm").runInNewContext(listener, {
+    app: { on: (event, callback) => callbacks.set(event, callback) },
+    managedDevicePolicy: null,
+    updateManager: null,
+    quitSave: quitSaveFor({}),
+    performSyncTeardown: () => {
+      throw new Error("teardown failed");
+    },
+  });
+  const quit = () => callbacks.get("before-quit")({ preventDefault: () => prevented++ });
+  assert.throws(quit, /teardown failed/);
+  quit();
+  assert.equal(prevented, 1, "the second quit goes through");
+});
+
+test("before-quit stops in-flight meeting starts before closing the meeting audit log", async (t) => {
+  const source = readSource("main.js");
+  const listener = source.slice(
+    source.indexOf("  let isShuttingDown = false;"),
+    source.indexOf("\n}\n\nfunction performSyncTeardown")
+  );
+  const teardown = source.slice(source.indexOf("function performSyncTeardown()"));
+  const callbacks = new Map();
+  const order = [];
+  let releaseStop;
+  const stopPending = new Promise((resolve) => {
+    releaseStop = resolve;
+  });
+  let exited = false;
+  const closeMediaPlayer = t.mock.fn();
+  const context = {
+    require: mockQuitRequire(closeMediaPlayer),
+    app: {
+      on: (event, callback) => callbacks.set(event, callback),
+      exit: () => {
+        exited = true;
+      },
+    },
+    ipcHandlers: {
+      _noteFilesSync: { flushSync: () => {} },
+      _cleanupTextEditMonitor: () => {},
+      stopMeetingStartsForQuit: async () => {
+        order.push("stopStarts:begin");
+        await stopPending;
+        order.push("stopStarts:end");
+      },
+    },
+    sidecarRegistry: { shutdownAll: async () => {} },
+    meetingAuditLog: {
+      closeOpenSession: async () => {
+        order.push("audit:close");
+      },
+    },
+    updateManager: { isQuittingForUpdate: false, cleanup: () => {} },
+    windowManager: null,
+    quitSave: quitSaveFor({}),
+    isLiveWindow: () => false,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    globalShortcut: { unregisterAll: () => {} },
+    clearPendingNoteDeepLink: () => {},
+  };
+  for (const name of [
+    "registryLoader",
+    "disposeRegistryIpc",
+    "wakeRewarmTimer",
+    "whisperManager",
+    "authBridgeServer",
+    "cliBridge",
+    "hotkeyManager",
+    "globeKeyManager",
+    "windowsKeyManager",
+    "linuxKeyManager",
+    "meetingDetectionEngine",
+    "googleCalendarManager",
+    "microsoftCalendarManager",
+    "appleCalendarManager",
+    "calendarReminderScheduler",
+    "audioTapManager",
+    "linuxPortalAudioManager",
+    "windowsLoopbackAudioManager",
+    "meetingAecManager",
+    "textEditMonitor",
+    "managedDevicePolicy",
+  ])
+    context[name] = null;
+  require("node:vm").runInNewContext(`${listener}\n${teardown}`, context);
+  callbacks.get("before-quit")({ preventDefault: () => {} });
+  await Promise.resolve();
+  assert.deepEqual(order, ["stopStarts:begin"]);
+  releaseStop();
+  await settle();
+  assert.deepEqual(order, ["stopStarts:begin", "stopStarts:end", "audit:close"]);
+  assert.equal(closeMediaPlayer.mock.callCount(), 1);
+  assert.equal(exited, true);
+});
 
 test("real local folder deletion cleans unmigrated tombstones omitted from live result IDs", async (t) => {
   const db = useRealDatabase(t);
@@ -1553,5 +2162,54 @@ for (const [firstName, secondName] of [
       "second image"
     );
     assert.equal(fs.existsSync(secondDir), false);
+  });
+}
+
+for (const timing of ["before", "after"]) {
+  test(`guest refresh ${timing} deletion confirmation removes the note from SQLite and the mirror`, async (t) => {
+    const db = useRealDatabase(t);
+    if (!db) return;
+    const previous = process.env.OPENWHISPR_API_URL;
+    t.after(() => {
+      if (previous === undefined) delete process.env.OPENWHISPR_API_URL;
+      else process.env.OPENWHISPR_API_URL = previous;
+    });
+    process.env.OPENWHISPR_API_URL = "https://api.openwhispr.test";
+    const generation = tokenState.generation;
+    assert.equal((await invoke("set-active-account-scope", "departing", generation)).success, true);
+    const note = db.saveNote("My note", "local body", "personal").note;
+    await enableMirror();
+    const file = fileOf(note.id);
+    const refreshAsGuest = async () => {
+      assert.equal((await invoke("set-active-account-scope", null, generation)).success, true);
+    };
+    t.mock.method(electronStub.net, "fetch", async (url, init) => {
+      if (url.endsWith("/api/auth/delete-account") && timing === "before") {
+        await refreshAsGuest();
+        await target.refreshEffectivePolicy();
+        init.signal.throwIfAborted();
+      }
+      // The account is gone once the server says so, even if the connection then drops.
+      if (url.endsWith("/api/auth/delete-account"))
+        return new Response(
+          new ReadableStream({
+            start: (body) => body.error(new Error("net::ERR_CONNECTION_RESET")),
+          })
+        );
+      return Response.json({ success: true });
+    });
+    const remote = await invoke("cloud-api-request", {
+      path: "/api/auth/delete-account",
+      method: "DELETE",
+      expectedAuthGeneration: generation,
+    });
+    assert.equal(remote.success, true, remote.error);
+    if (timing === "after") await refreshAsGuest();
+    const result = await invoke("delete-account-data", "departing", generation);
+    assert.equal(result.success, true, result.error);
+    await settle();
+    assert.equal(db.activeAccountId, null);
+    assert.deepEqual(db.getExistingNoteIds([note.id]), []);
+    assert.equal(fs.existsSync(file), false);
   });
 }

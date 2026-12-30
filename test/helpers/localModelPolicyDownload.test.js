@@ -186,6 +186,8 @@ function parakeetEngine() {
   manager.getModelsDir = () => modelsDirectory;
   manager.serverManager.getModelsDir = () => modelsDirectory;
   manager.serverManager.isAvailable = () => false;
+  // This fixture serves an ONNX tarball even on Macs with the CoreML helper installed.
+  manager.serverManager.coreMlServer.isAvailable = () => false;
   pointCatalogAt(
     "parakeetModels",
     PARAKEET_MODEL,
@@ -251,11 +253,12 @@ test.before(async () => {
   for (const file of getRequiredModelFiles(PARAKEET_MODEL)) {
     fs.writeFileSync(path.join(archiveRoot, extractDirectory, file), "weights");
   }
-  const archivePath = path.join(archiveRoot, "archive.tar.bz2");
-  execFileSync("tar", ["-cjf", archivePath, "-C", archiveRoot, extractDirectory], {
+  // Relative paths: GNU tar on a Windows PATH reads a drive letter's colon as a remote host.
+  execFileSync("tar", ["-cjf", "archive.tar.bz2", extractDirectory], {
+    cwd: archiveRoot,
     env: { ...process.env, COPYFILE_DISABLE: "1" },
   });
-  parakeetArchive = fs.readFileSync(archivePath);
+  parakeetArchive = fs.readFileSync(path.join(archiveRoot, "archive.tar.bz2"));
 });
 
 test.after(async () => {
@@ -375,6 +378,8 @@ test("gguf: a revocation before the transfer starts takes no download slot", asy
 });
 
 test("parakeet: a revocation during extraction kills tar and keeps the finished archive", async (t) => {
+  // Windows extracts bz2 archives with the bundled JavaScript fallback, never system tar.
+  if (process.platform === "win32") return t.skip("Windows never extracts bz2 with system tar");
   const fakeBin = directory("fake-tar");
   const started = path.join(fakeBin, "started");
   fs.writeFileSync(path.join(fakeBin, "tar"), `#!/bin/sh\ntouch "${started}"\nexec sleep 30\n`, {

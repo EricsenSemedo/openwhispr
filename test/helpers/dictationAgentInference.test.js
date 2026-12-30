@@ -414,6 +414,27 @@ const visionOverride = {
   dictationAgentVisionModel: "gemini-2.5-flash",
 };
 
+test("a missing local assistant model never routes text or screenshots to a remote provider", () => {
+  const settings = {
+    ...panelSettings,
+    ...visionOverride,
+    isSignedIn: true,
+    dictationAgentMode: "local",
+    dictationAgentProvider: "qwen",
+    dictationAgentModel: "",
+  };
+  for (const hasScreenContext of [false, true]) {
+    const { config, attachScreenContext } = panel(settings, { hasScreenContext });
+    assert.equal(config.scope, "dictationAgent");
+    assert.equal(config.mode, "local");
+    assert.equal(config.model, "");
+    assert.equal(attachScreenContext, false);
+  }
+  const restored = { ...settings, dictationAgentModel: "qwen3.5-0.8b-q4_k_m" };
+  assert.equal(panel(restored).config.model, restored.dictationAgentModel);
+  assert.equal(panel(restored, { hasScreenContext: true }).config.scope, "dictationAgentVision");
+});
+
 test("a screenshot swaps the panel onto the vision override and keeps the image", () => {
   const { config, attachScreenContext } = panel(
     { ...panelSettings, ...visionOverride },
@@ -517,4 +538,31 @@ test("another scope's block doesn't hold an unreachable assistant back from Chat
   });
 
   assert.equal(config.scope, "chatIntelligence");
+});
+
+test("a held managed agent scope stays reachable so the command reports why", async (t) => {
+  const { resolveDictationAgentInference } = await load();
+  const { useEnterpriseIdentityStore } =
+    await import("../../src/stores/enterpriseIdentityStore.ts");
+  const previous = useEnterpriseIdentityStore.getState();
+  t.after(() => useEnterpriseIdentityStore.setState(previous));
+  useEnterpriseIdentityStore.setState({
+    accountId: "member",
+    workspaceId: "workspace-a",
+    authGeneration: 1,
+    status: "error",
+    config: null,
+    managedScopes: ["dictationAgent"],
+    enforcedScopes: ["dictationAgent"],
+  });
+
+  const result = resolveDictationAgentInference({
+    ...baseSettings,
+    dictationAgentMode: "openwhispr",
+    enterpriseSetupMode: "auto",
+  });
+
+  assert.equal(result.reachable, true);
+  assert.equal(result.config.provider, undefined);
+  assert.equal(result.config.inferenceScope, "dictationAgent");
 });

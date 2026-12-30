@@ -8,16 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  ChevronDown,
-  Download,
-  FileText,
-  NotebookPen,
-  PanelRight,
-  Plus,
-  Sparkles,
-  Upload,
-} from "./icons";
+import { ChevronDown, Download, FileText, Plus, Sparkles, Upload } from "./icons";
 import { Textarea } from "./ui/textarea";
 import { Button } from "./ui/button";
 import { PAGE_CONTENT_WIDTH_CLASS } from "./ui/pageWidth";
@@ -31,8 +22,6 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { useToast } from "./ui/useToast";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "./ui/tabs";
-import SnippetsView from "./SnippetsView";
 import DictionaryEmptyIllustration from "./DictionaryEmptyIllustration";
 import { DictionaryListPicker } from "./dictionary/DictionaryListPicker";
 import { DictionaryToolbar } from "./dictionary/DictionaryToolbar";
@@ -63,13 +52,16 @@ import {
   SORT_LABEL_KEYS,
   type SortKey,
 } from "./dictionary/dictionaryViewModel";
-import { useSettings } from "../hooks/useSettings";
 import { useListsOwnerRevision } from "../hooks/useListsOwnerRevision";
-import { getSettings } from "../stores/settingsStore";
+import {
+  getSettings,
+  selectPolicyEffectiveSettings,
+  useSettingsStore,
+} from "../stores/settingsStore";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useAuth } from "../hooks/useAuth";
 import { useSharedDictionaryStore, type ListKey } from "../stores/sharedDictionaryStore";
-import { getAgentName } from "../utils/agentName";
+import { useAgentName } from "../utils/agentName";
 import { parseDictionaryImportText } from "../helpers/dictionaryImport";
 import {
   DICTIONARY_MAX_WORDS,
@@ -87,10 +79,11 @@ import {
 import { getSherpaHotwordsScore, MAX_SHERPA_HOTWORDS } from "../utils/sherpaHotwords";
 import { getParakeetModelInfo } from "../models/ModelRegistry";
 import { workspaceCan } from "../lib/capabilities";
-import { selectPolicyEffectiveSettings, useSettingsStore } from "../stores/settingsStore";
 import { usePolicySnapshot } from "../hooks/usePolicy";
+import { useOptionalAutoLearnCorrections } from "../hooks/autoLearnContext";
+import { Toggle } from "./ui/toggle";
 import { useManagedScopeResolution } from "../stores/enterpriseIdentityStore";
-import { resolveTranscriptionRoute } from "../helpers/transcriptionRoute";
+import { isOpenRouterEndpoint, resolveTranscriptionRoute } from "../helpers/transcriptionRoute";
 
 interface DragonImportScope {
   workspaceId: string | null;
@@ -174,26 +167,37 @@ const sameWord = (left: string, right: string): boolean =>
 interface DictionaryViewProps {
   // Opens Plans & Billing from a Shared list's upsell.
   onUpgrade: () => void;
+  // Highlights the add input and Add button when arriving from Explore OpenWhispr.
+  guided?: boolean;
 }
 
 // Remounted when the personal lists start belonging to another account, which
 // closes any open editor or selection; an edit from the old instance carries
 // its owner and is refused.
-export default function DictionaryView({ onUpgrade }: DictionaryViewProps): ReactElement {
+export default function DictionaryView({
+  onUpgrade,
+  guided = false,
+}: DictionaryViewProps): ReactElement {
   const listsOwner = useListsOwnerRevision();
-  return <DictionaryPage key={listsOwner} listsOwner={listsOwner} onUpgrade={onUpgrade} />;
+  return (
+    <DictionaryPage
+      key={listsOwner}
+      listsOwner={listsOwner}
+      onUpgrade={onUpgrade}
+      guided={guided}
+    />
+  );
 }
 
 function DictionaryPage({
   onUpgrade,
+  guided = false,
   listsOwner,
 }: DictionaryViewProps & { listsOwner: number }): ReactElement {
   const { t, i18n } = useTranslation();
-  const {
-    customDictionary,
-    updateCustomDictionary: updateStoredDictionary,
-    snippets,
-  } = useSettings();
+  const customDictionary = useSettingsStore((settings) => settings.customDictionary);
+  const updateStoredDictionary = useSettingsStore((settings) => settings.updateCustomDictionary);
+  const snippets = useSettingsStore((settings) => settings.snippets);
   const updateCustomDictionary = useCallback(
     (changes: { add?: string[]; remove?: string[] }): void =>
       updateStoredDictionary(changes, listsOwner),
@@ -209,7 +213,7 @@ function DictionaryPage({
   );
   const currentSharingScope = useRef(sharingScope);
   currentSharingScope.current = sharingScope;
-  const agentName = getAgentName();
+  const { agentName } = useAgentName();
   const { toast } = useToast();
 
   const status = useSharedDictionaryStore((state) => state.status);
@@ -219,7 +223,6 @@ function DictionaryPage({
   const lastSyncedAt = useSharedDictionaryStore((state) => state.lastSyncedAt);
   const requestedList = useSharedDictionaryStore((state) => state.requestedList);
 
-  const [tab, setTab] = useState("dictionary");
   const [list, setList] = useState<ListKey>(requestedList ?? "all");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>(readSort);
@@ -267,6 +270,8 @@ function DictionaryPage({
   const bulkImportChosen = useRef(false);
   const bulkTextareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const autoLearn = useOptionalAutoLearnCorrections();
+  const autoPasteEnabled = useSettingsStore((s) => s.autoPasteEnabled ?? true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const getScrollElement = useCallback((): HTMLElement | null => scrollRef.current, []);
 
@@ -297,11 +302,9 @@ function DictionaryPage({
     };
   }, []);
 
-  // The arrival toast's "View words" can ask for a list while the page is open,
-  // even on the Snippets tab.
+  // The arrival toast's "View words" can ask for a list while the page is open.
   useEffect(() => {
     if (!requestedList) return;
-    setTab("dictionary");
     setList(requestedList);
     // A search left over from before would filter out the words it asked to show.
     setSearch("");
@@ -328,16 +331,25 @@ function DictionaryPage({
   );
   const personalDictation =
     useManagedScopeResolution("transcription", enterpriseTranscriptionSetupMode).kind === "manual";
-  const dictationEndpoint = useSettingsStore((settings) => {
+  const remoteIgnoredTarget = useSettingsStore((settings) => {
     const s = selectPolicyEffectiveSettings(settings, policyState);
     if (s.useLocalWhisper || s.cloudTranscriptionMode === "openwhispr") return null;
     const route = resolveTranscriptionRoute({ settings: s });
-    return route.transport === "http-batch" ? route.endpoint : null;
+    if (route.transport !== "http-batch") return null;
+    if (dictionaryReachesTranscriptionModel(route.endpoint, { model: route.model ?? "" })) {
+      return null;
+    }
+    if (isOpenRouterEndpoint(route.endpoint)) return "openrouter";
+    return route.model ? `model:${route.model}` : null;
   });
-  const dictionaryIgnored =
-    personalDictation &&
-    dictationEndpoint !== null &&
-    !dictionaryReachesTranscriptionModel(dictationEndpoint);
+  const remoteIgnoredNotice =
+    personalDictation && remoteIgnoredTarget
+      ? remoteIgnoredTarget === "openrouter"
+        ? t("dictionary.openRouterIgnoredNotice")
+        : t("dictionary.localModelIgnoredNotice", {
+            model: remoteIgnoredTarget.slice("model:".length),
+          })
+      : null;
   // The local sherpa model dictation runs, the way audioManager picks it.
   const localSherpaModel = useSettingsStore((settings) => {
     const s = selectPolicyEffectiveSettings(settings, policyState);
@@ -614,7 +626,7 @@ function DictionaryPage({
       <>
         {sentences.join(" ")}
         {notes.length > 0 && (
-          <span className="mt-2 block text-xs text-foreground/45">{notes.join(" ")}</span>
+          <span className="mt-2 block text-xs text-primary/45">{notes.join(" ")}</span>
         )}
       </>
     );
@@ -733,8 +745,8 @@ function DictionaryPage({
   const emptyPersonalState = (
     <div className="flex min-h-64 items-start px-6 py-6">
       <div className="relative z-10 w-full min-w-0 md:w-3/5">
-        <h2 className="text-xl font-normal text-foreground">{t("dictionary.emptyTitle")}</h2>
-        <p className="mt-3 max-w-xl text-base leading-relaxed text-foreground/50 dark:text-foreground/65">
+        <h2 className="text-xl font-normal text-primary">{t("dictionary.emptyTitle")}</h2>
+        <p className="mt-3 max-w-xl text-base leading-relaxed text-primary/50 dark:text-primary/65">
           {t("dictionary.emptyDescription", { agentName })}
         </p>
         <Button className="mt-6 px-5 font-normal" onClick={() => addInputRef.current?.focus()}>
@@ -766,7 +778,7 @@ function DictionaryPage({
       <div
         className={cn(
           CARD_SURFACE_CLASS,
-          "relative overflow-hidden rounded-3xl shadow-sm dark:bg-surface-window"
+          "relative overflow-hidden rounded-3xl shadow-sm dark:bg-surface-secondary"
         )}
       >
         {emptyPersonalState}
@@ -780,8 +792,8 @@ function DictionaryPage({
         )}
         style={selectionActive ? { paddingBottom: selectionBarClearance } : undefined}
       >
-        <div className="flex items-center justify-between gap-3 border-b border-dashed border-foreground/10 pb-2 dark:border-white/10">
-          <h3 dir="auto" className="truncate text-[11px] font-semibold text-foreground/45">
+        <div className="flex items-center justify-between gap-3 border-b border-dashed border-text-primary/10 pb-2">
+          <h3 dir="auto" className="truncate text-[11px] font-semibold text-primary/45">
             {openEntry?.label} · {headerDetail}
           </h3>
           <div className="flex shrink-0 items-center gap-3">
@@ -790,24 +802,24 @@ function DictionaryPage({
                 <button
                   onClick={() => setConfirmClear(true)}
                   aria-label={t("dictionary.clearAll")}
-                  className="text-[11px] text-foreground/45 transition-colors hover:text-destructive/70"
+                  className="text-[11px] text-primary/45 transition-colors hover:text-red/70"
                 >
                   {t("dictionary.clearAll")}
                 </button>
                 <button
                   onClick={() => void actions.exportPersonal()}
                   aria-label={t("dictionary.exportDictionary")}
-                  className="text-foreground/45 transition-colors hover:text-foreground/60"
+                  className="text-primary/45 transition-colors hover:text-primary/60"
                 >
                   <Download size={12} />
                 </button>
               </>
             )}
-            <span className="text-[10px] text-foreground/40">{t(SORT_LABEL_KEYS[sort])}</span>
+            <span className="text-[10px] text-primary/40">{t(SORT_LABEL_KEYS[sort])}</span>
           </div>
         </div>
         {rows.length === 0 ? (
-          <p dir="auto" className="py-6 text-center text-xs text-foreground/45">
+          <p dir="auto" className="py-6 text-center text-xs text-primary/45">
             {!listIsEmpty
               ? t("dictionary.shared.noMatches", { query: search.trim() })
               : openListHasEntries
@@ -838,10 +850,9 @@ function DictionaryPage({
     );
 
   return (
-    <Tabs
+    <div
       dir={i18n.dir()}
-      value={tab}
-      onValueChange={setTab}
+      data-dictionary-view=""
       className="@container/dictionary flex flex-col h-full"
     >
       <ConfirmDialog
@@ -893,54 +904,33 @@ function DictionaryPage({
         onShare={shareRequested}
       />
 
-      <div
-        className={cn(
-          PAGE_CONTENT_WIDTH_CLASS,
-          "flex flex-col items-stretch justify-between gap-3 px-6 pt-6 @[640px]/dictionary:flex-row @[640px]/dictionary:items-center"
-        )}
-      >
-        <TabsList variant="pill" className="shrink-0 self-start">
-          <TabsTrigger value="dictionary" variant="pill">
-            <NotebookPen size={17} />
-            {t("dictionary.tabDictionary")}
-          </TabsTrigger>
-          <TabsTrigger value="snippets" variant="pill">
-            <PanelRight size={17} />
-            {t("dictionary.tabSnippets")}
-          </TabsTrigger>
-        </TabsList>
-        {tab === "dictionary" && (
-          <DictionaryToolbar
-            listPicker={
-              pickerShown ? (
-                <DictionaryListPicker
-                  entries={pickerEntries}
-                  selected={openList}
-                  onSelect={selectList}
-                />
-              ) : undefined
-            }
-            search={search}
-            onSearchChange={setSearch}
-            sort={sort}
-            onSortChange={(next) => {
-              setSort(next);
-              writeStorage(SORT_STORAGE_KEY, next);
-            }}
-            showSync={isSignedIn}
-            syncing={storeSyncing || actions.syncing}
-            lastSyncedAt={lastSyncedAt}
-            onSync={() => void actions.sync()}
-          />
-        )}
+      <div className={cn(PAGE_CONTENT_WIDTH_CLASS, "flex shrink-0 items-center px-6 pt-5")}>
+        <DictionaryToolbar
+          listPicker={
+            pickerShown ? (
+              <DictionaryListPicker
+                entries={pickerEntries}
+                selected={openList}
+                onSelect={selectList}
+              />
+            ) : undefined
+          }
+          search={search}
+          onSearchChange={setSearch}
+          sort={sort}
+          onSortChange={(next) => {
+            setSort(next);
+            writeStorage(SORT_STORAGE_KEY, next);
+          }}
+          showSync={isSignedIn}
+          syncing={storeSyncing || actions.syncing}
+          lastSyncedAt={lastSyncedAt}
+          onSync={() => void actions.sync()}
+        />
       </div>
 
-      <TabsContent
-        ref={scrollRef}
-        value="dictionary"
-        className="flex-1 min-h-0 mt-0 overflow-y-auto"
-      >
-        <div className={cn(PAGE_CONTENT_WIDTH_CLASS, "px-6 py-5")}>
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
+        <div className={cn(PAGE_CONTENT_WIDTH_CLASS, "px-6 pt-4", guided ? "pb-20" : "pb-5")}>
           <div className="flex min-w-0 flex-1 flex-col gap-3">
             {lockedAccess && !readOnlyList ? (
               <SharedDictionaryLocked
@@ -975,6 +965,7 @@ function DictionaryPage({
                     actions.wordsInTarget(addTarget).some((existing) => sameWord(existing, word))
                   }
                   isHiddenInTarget={(word) => actions.isHiddenInTarget(addTarget, word)}
+                  isAgentName={(word) => sameWord(word, agentName)}
                   onUnhide={(word) => actions.unhideInTarget(addTarget, word)}
                   onImport={() => setShowBulkImport(true)}
                   importMenu={
@@ -983,7 +974,7 @@ function DictionaryPage({
                           <button
                             type="button"
                             aria-label={t("dictionary.importWords")}
-                            className="flex h-6 shrink-0 items-center gap-1 rounded-[5px] px-1 text-foreground/45 transition-colors hover:bg-foreground/5 hover:text-foreground/70"
+                            className="flex h-6 shrink-0 items-center gap-1 rounded-[5px] px-1 text-primary/45 transition-colors hover:bg-text-primary/5 hover:text-primary/70"
                           >
                             <Upload size={13} />
                             <ChevronDown size={11} />
@@ -993,11 +984,12 @@ function DictionaryPage({
                       : undefined
                   }
                   inputRef={addInputRef}
+                  guided={guided && userWords.length === 0 && (snapshot?.entries.length ?? 0) === 0}
                 />
 
                 {/* ─── Bulk import ─── */}
                 {showBulkImport && !readOnlyList && (
-                  <div className="rounded-md border border-primary/30 dark:border-primary/40 px-3 pt-2.5 pb-2">
+                  <div className="rounded-md border border-brand-solid/30 dark:border-brand-solid/40 px-3 pt-2.5 pb-2">
                     <Textarea
                       ref={bulkTextareaRef}
                       dir="auto"
@@ -1006,13 +998,13 @@ function DictionaryPage({
                       onChange={(e) => setBulkText(e.target.value)}
                       placeholder={t("dictionary.importPlaceholder")}
                       rows={4}
-                      className="input-inline min-h-[72px] resize-none border-0 shadow-none rounded-none bg-transparent p-0 text-xs text-foreground placeholder:text-foreground/45 hover:border-0 focus:border-0 focus:ring-0"
+                      className="input-inline min-h-[72px] resize-none border-0 shadow-none rounded-none bg-transparent p-0 text-xs text-primary placeholder:text-primary/45 hover:border-0 focus:border-0 focus:ring-0"
                     />
                     <div className="flex items-center justify-between pt-1.5">
-                      <p className="text-xs text-foreground/45">
+                      <p className="text-xs text-primary/45">
                         {t("dictionary.separateWithCommas")}
                         {pendingImportCount > 0 && (
-                          <span className="text-success">
+                          <span className="text-green">
                             {" • "}
                             {t("dictionary.wordsReady", { count: pendingImportCount })}
                           </span>
@@ -1043,14 +1035,14 @@ function DictionaryPage({
 
                 {/* ─── Agent name (always recognized) ─── */}
                 {personalView && !listIsEmpty && (
-                  <div className="flex items-center justify-between gap-3 rounded-lg border border-primary/15 bg-primary/3 px-4 py-2.5 dark:border-primary/20 dark:bg-primary/6">
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-brand-solid/15 bg-brand-solid/3 px-4 py-2.5 dark:border-brand-solid/20 dark:bg-brand-solid/6">
                     <div className="flex items-center gap-2 min-w-0">
-                      <Sparkles size={11} className="text-primary/70 shrink-0" />
-                      <span dir="auto" className="text-xs font-medium text-primary truncate">
+                      <Sparkles size={11} className="text-brand-solid/70 shrink-0" />
+                      <span dir="auto" className="text-xs font-medium text-brand-solid truncate">
                         {agentName}
                       </span>
                     </div>
-                    <span className="text-xs text-foreground/45 shrink-0">
+                    <span className="text-xs text-primary/45 shrink-0">
                       {t("dictionary.agentDefault")}
                     </span>
                   </div>
@@ -1063,6 +1055,7 @@ function DictionaryPage({
                     count={selectedRows.length}
                     total={rows.length}
                     allShownSelected={selection.allShownSelected}
+                    lifted={guided}
                     onSelectAll={selection.selectAll}
                     onClear={clearSelection}
                     onDelete={selectedPersonal.length > 0 ? deleteSelectedPersonal : undefined}
@@ -1091,30 +1084,52 @@ function DictionaryPage({
                     }
                   />
                 )}
+
+                {/* ─── Auto-learn from corrections (Personal / All words views) ─── */}
+                {personalView && autoLearn && (
+                  <div
+                    className={cn(
+                      "flex items-center justify-between gap-4 rounded-lg border border-default/70 bg-surface-primary/50 px-4 py-2.5",
+                      !autoPasteEnabled && !autoLearn.autoLearnCorrections && "opacity-60",
+                      selectionActive && "mt-2"
+                    )}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-primary">
+                        {t("settingsPage.dictionary.autoLearnTitle")}
+                      </p>
+                      <p className="text-xs text-secondary/80 mt-0.5 leading-relaxed">
+                        {autoPasteEnabled
+                          ? t("settingsPage.dictionary.autoLearnDescription")
+                          : t("settingsPage.general.dictation.autoLearnRequiresPaste")}
+                      </p>
+                    </div>
+                    <Toggle
+                      ariaLabel={t("settingsPage.dictionary.autoLearnTitle")}
+                      checked={autoLearn.autoLearnCorrections}
+                      disabled={!autoPasteEnabled && !autoLearn.autoLearnCorrections}
+                      onChange={autoLearn.setAutoLearnCorrections}
+                    />
+                  </div>
+                )}
               </>
             )}
 
             {/* ─── Provider notices ─── */}
-            {dictionaryIgnored ? (
-              <p className="text-xs text-foreground/45 leading-relaxed">
-                {t("dictionary.openRouterIgnoredNotice")}
-              </p>
+            {remoteIgnoredNotice ? (
+              <p className="text-xs text-primary/45 leading-relaxed">{remoteIgnoredNotice}</p>
             ) : localSherpaNotice ? (
-              <p className="text-xs text-foreground/45 leading-relaxed">{localSherpaNotice}</p>
+              <p className="text-xs text-primary/45 leading-relaxed">{localSherpaNotice}</p>
             ) : (
               promptChars > WHISPER_DECODER_PROMPT_CHARS && (
-                <p className="text-xs text-foreground/45 leading-relaxed">
+                <p className="text-xs text-primary/45 leading-relaxed">
                   {t("dictionary.promptLimitNotice", { chars: promptChars })}
                 </p>
               )
             )}
           </div>
         </div>
-      </TabsContent>
-
-      <TabsContent value="snippets" className="flex-1 min-h-0 mt-0 overflow-y-auto">
-        <SnippetsView />
-      </TabsContent>
-    </Tabs>
+      </div>
+    </div>
   );
 }

@@ -25,6 +25,7 @@ const mockSwitchMode = jest.fn();
 let mockLocalReasoningReady = false;
 const mockPrivateReadiness = jest.fn();
 let mockFocusEffect: (() => (() => void) | undefined) | undefined;
+const mockFocusEffects = new Set<() => (() => void) | undefined>();
 const MockText = require('react-native').Text;
 
 jest.mock('@/components/ui/Text', () => ({ Text: require('react-native').Text }));
@@ -36,6 +37,7 @@ jest.mock('expo-router', () => ({
   // Tests call the latest effect to act out returning to the page.
   useFocusEffect: (effect: () => (() => void) | undefined) => {
     mockFocusEffect = effect;
+    mockFocusEffects.add(effect);
   },
 }));
 const mockLocalReadiness = jest.fn();
@@ -65,6 +67,11 @@ jest.mock('@/components/settings/OnDeviceModelSection', () => ({
     </MockText>
   ),
 }));
+jest.mock('@/components/settings/OnDeviceCleanupModelSection', () => ({
+  OnDeviceCleanupModelSection: ({ picked }: { picked?: string }) => (
+    <MockText>{`On-device cleanup models, picked ${picked ?? 'Automatic'}`}</MockText>
+  ),
+}));
 const mockToggle = jest.fn();
 jest.mock('@/hooks/useConfigToggle', () => ({
   useConfigToggle: (key: string) => (value: unknown) => mockToggle(key, value),
@@ -73,8 +80,8 @@ jest.mock('@/store/useCustomPromptsStore', () => ({
   useCustomPromptsStore: (selector: (state: unknown) => unknown) =>
     selector({ customPrompts: { cleanup: mockStoredPrompt } }),
 }));
-jest.mock('@react-navigation/elements', () => ({ useHeaderHeight: () => 0 }));
-jest.mock('@react-navigation/native', () => ({
+jest.mock('expo-router/react-navigation', () => ({
+  useHeaderHeight: () => 0,
   useNavigation: () => ({ dispatch: mockDispatch }),
   usePreventRemove: (...args: unknown[]) => mockPreventRemove(...args),
 }));
@@ -128,6 +135,7 @@ jest.mock('@/services/providers/ProviderCredentials', () => ({
 
 import { WorkflowSettingsScreen } from '../WorkflowSettingsScreen';
 import { CLOUD_CLEANUP_NEEDS_ACCOUNT_NOTE } from '@/lib/aiWorkflows';
+import { LocalCleanupModelService } from '@/services/reasoning/LocalCleanupModelService';
 
 function chooseProvider(provider: string): void {
   fireEvent.press(screen.getByText('Provider'));
@@ -1553,4 +1561,112 @@ it('lists a legacy model only while it is the saved selection', async () => {
   expect(screen.queryByText('GPT-5 Mini')).toBeNull();
   expect(screen.getByText('GPT-6 Luna')).toBeTruthy();
   await waitFor(() => expect(mockCredentialStatus).toHaveBeenCalled());
+});
+
+describe('Text Cleanup when local GGUF models are available', () => {
+  let isAvailableSpy: jest.SpyInstance;
+  let getDownloadedMapSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    isAvailableSpy = jest.spyOn(LocalCleanupModelService, 'isAvailable').mockReturnValue(true);
+    getDownloadedMapSpy = jest
+      .spyOn(LocalCleanupModelService, 'getDownloadedMap')
+      .mockResolvedValue({
+        'openwhispr-text-edit-0.8b-v1-q8_0': false,
+        'openwhispr-text-edit-2b-v1-q4_k_m': false,
+        'openwhispr-text-edit-4b-v1-q4_k_m': false,
+      });
+    mockScope = 'cleanup';
+  });
+
+  afterEach(() => {
+    isAvailableSpy.mockRestore();
+    getDownloadedMapSpy.mockRestore();
+    jest.useRealTimers();
+  });
+
+  it.each([
+    ['appleIntelligenceOff', 'Apple Intelligence is turned off in iOS Settings.'],
+    [
+      'unsupportedLanguage',
+      "Apple Intelligence doesn't support Polish (Poland), your iPhone's language.",
+    ],
+  ])('does not show Apple Intelligence %s status on the On-Device row', async (status, reason) => {
+    mockLocalReadiness.mockResolvedValue({
+      status,
+      tokenCounting: false,
+      deviceLanguage: 'Polish (Poland)',
+    });
+    render(<WorkflowSettingsScreen />);
+    await act(async () => {});
+    expect(screen.queryByText(reason)).not.toBeOnTheScreen();
+    expect(modeRow('On-Device').props.accessibilityState?.disabled).toBeFalsy();
+  });
+
+  it('does not show the Apple Intelligence waiting note or poll when ineligible, and switches on return after downloading GGUF', async () => {
+    jest.useFakeTimers();
+    mockLocalReadiness.mockResolvedValue({ status: 'unsupportedDevice', tokenCounting: false });
+    mockConfig = { defaultMode: 'cloud', inference: { cleanup: { mode: 'openwhispr' } } };
+    mockSwitchMode.mockResolvedValueOnce('needs-model');
+
+    render(<WorkflowSettingsScreen />);
+    await act(async () => {});
+    fireEvent.press(screen.getByText('On-Device'));
+    await waitFor(() => expect(mockSwitchMode).toHaveBeenCalledTimes(1));
+
+    expect(
+      screen.queryByText(
+        'Switches to On-Device once Apple Intelligence is ready, while this page stays open.',
+      ),
+    ).not.toBeOnTheScreen();
+
+    const readinessCallsBefore = mockLocalReadiness.mock.calls.length;
+    let leavePage: (() => void) | undefined;
+    await act(async () => {
+      leavePage = mockFocusEffect?.();
+    });
+    await act(async () => {
+      jest.advanceTimersByTime(30_000);
+    });
+    expect(mockLocalReadiness).toHaveBeenCalledTimes(readinessCallsBefore);
+    expect(mockSwitchMode).toHaveBeenCalledTimes(1);
+    leavePage?.();
+
+    getDownloadedMapSpy.mockResolvedValue({
+      'openwhispr-text-edit-0.8b-v1-q8_0': false,
+      'openwhispr-text-edit-2b-v1-q4_k_m': true,
+      'openwhispr-text-edit-4b-v1-q4_k_m': false,
+    });
+    await act(async () => {
+      leavePage = mockFocusEffect?.();
+    });
+    await waitFor(() => expect(mockSwitchMode).toHaveBeenCalledTimes(2));
+    expect(mockSwitchMode).toHaveBeenLastCalledWith('cleanup', 'local');
+    expect(selectedMode()).toBe('On-Device');
+    leavePage?.();
+  });
+
+  it('shows Unused Cleanup Models storage recovery even when Text Cleanup is turned off', async () => {
+    mockScope = 'cleanup';
+    mockConfig = { cleanupEnabled: false };
+    mockFocusEffects.clear();
+    const storageSpy = jest
+      .spyOn(LocalCleanupModelService, 'getLegacyCleanupStorageBytes')
+      .mockResolvedValue(811_843_616);
+    try {
+      render(<WorkflowSettingsScreen />);
+      await act(async () => {
+        for (const effect of mockFocusEffects) effect();
+      });
+      const row = await screen.findByText('Unused Cleanup Models');
+      expect(screen.getByText('774.2 MB on device · Delete to free up storage.')).toBeTruthy();
+      fireEvent.press(row);
+      expect(mockPush).toHaveBeenCalledWith({
+        pathname: '/(account)/model-download',
+        params: { kind: 'cleanup' },
+      });
+    } finally {
+      storageSpy.mockRestore();
+    }
+  });
 });

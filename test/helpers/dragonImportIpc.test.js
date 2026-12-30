@@ -1,4 +1,5 @@
 const test = require("node:test");
+const { disposeIpcServices } = require("./harness/ipcServices");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -85,17 +86,22 @@ function anything() {
   });
 }
 
+const target = {};
+
 test.before(() => {
   delete require.cache[handlersModulePath];
   const IPCHandlers = require(handlersModulePath);
   const Ctor = IPCHandlers.default || IPCHandlers;
   Ctor.prototype.setupHandlers.call(
-    new Proxy({}, { get: (value, property) => (property in value ? value[property] : anything()) })
+    new Proxy(target, {
+      get: (value, property) => (property in value ? value[property] : anything()),
+    })
   );
   assert.ok(handlers.get("dragon-import-pick-file"), "dragon handler must be registered");
 });
 
 test.after(() => {
+  disposeIpcServices(target);
   Module._load = originalLoad;
   fs.rmSync(importDir, { recursive: true, force: true });
 });
@@ -114,8 +120,11 @@ test("dragon import returns a TXT export's bytes for the renderer to parse", asy
     canceled: false,
     success: true,
     fileName: "dragon-words.txt",
-    bytes: fs.readFileSync(txtPath),
+    bytes: new Uint8Array(fs.readFileSync(txtPath)),
   });
+  // Only the file: a small read lands in Node's shared Buffer pool, and IPC
+  // sends a view's whole backing store.
+  assert.equal(result.bytes.buffer.byteLength, fs.statSync(txtPath).size);
 });
 
 test("dragon import returns a UTF-16 XML export's bytes undecoded", async () => {
@@ -123,7 +132,8 @@ test("dragon import returns a UTF-16 XML export's bytes undecoded", async () => 
   const result = await run();
   assert.equal(result.success, true);
   assert.equal(result.fileName, "dragon-words.xml");
-  assert.deepEqual(result.bytes, fs.readFileSync(xmlPath));
+  assert.deepEqual(result.bytes, new Uint8Array(fs.readFileSync(xmlPath)));
+  assert.equal(result.bytes.buffer.byteLength, fs.statSync(xmlPath).size);
 });
 
 test("dragon import refuses an oversized file before reading it", async () => {

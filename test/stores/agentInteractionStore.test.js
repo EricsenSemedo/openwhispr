@@ -151,6 +151,20 @@ test("legacy Settings and onboarding calendar calls still save successful connec
   assert.equal(useSettingsStore.getState().appleCalendarConnected, true);
 });
 
+test("a Microsoft identity conflict is reported without replacing the existing connection", async () => {
+  const store = await loadStore({
+    mcalStartOAuth: async () => ({ success: false, error: "microsoft_identity_conflict" }),
+  });
+  const { useSettingsStore } = await vite.ssrLoadModule("/stores/settingsStore.ts");
+  const accounts = [{ email: "work@test", tenantId: "work" }];
+  useSettingsStore.setState({ mcalAccounts: accounts });
+  assert.deepEqual(await store.connectTarget("microsoft"), {
+    status: "failed",
+    errorCode: "microsoft_identity_conflict",
+  });
+  assert.deepEqual(useSettingsStore.getState().mcalAccounts, accounts);
+});
+
 test("a question waits, keeps its draft, and resolves only once every answer is in", async () => {
   const store = await loadStore();
   const ctx = context("call-1");
@@ -666,4 +680,28 @@ test("Done never asks for a key the chat's model doesn't use", async () => {
   } finally {
     useSettingsStore.setState(previous, true);
   }
+});
+
+test("words said in a call add to the options picked and the text begun on the card", async () => {
+  const store = await loadStore();
+  const key = "m1::call-24";
+  const pending = store.requestInteraction(context("call-24").value, QUESTIONS);
+  const entry = () => store.useAgentInteractionStore.getState().entries[key];
+
+  // A single choice has one answer: the words replace a pick.
+  store.updateInteractionDraft(key, { goal: "balanced" });
+  assert.equal(store.answerWithText(key, "Speed, then cost", { append: true }), true);
+  store.updateInteractionDraft(key, { ...entry().draft, include: ["research", "wireframes"] });
+  assert.equal(store.answerWithText(key, "Add design as well.", { append: true }), true);
+  store.updateInteractionDraft(key, { ...entry().draft, notes: "Due" });
+  assert.equal(store.answerWithText(key, "Friday", { append: true }), true);
+  assert.equal(store.answerWithText(key, "after settle", { append: true }), false);
+  assert.deepEqual(await pending, {
+    status: "answered",
+    answers: {
+      goal: "Speed, then cost",
+      include: "Research, Wireframes, Add design as well.",
+      notes: "Due Friday",
+    },
+  });
 });

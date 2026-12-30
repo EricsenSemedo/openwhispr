@@ -7,6 +7,7 @@ const Module = require("node:module");
 const { managedPolicy } = require("./harness/policyFixtures");
 const { deferred } = require("./harness/deferred");
 const { withDevicePolicy } = require("./harness/devicePolicy");
+const { createSessionOwners } = require("./harness/sessionOwners");
 const { productOperationAllowed } = require("../../src/helpers/productPolicy");
 
 const handlersModulePath = require.resolve("../../src/helpers/ipcHandlers");
@@ -22,12 +23,14 @@ Date.now = () => realNow() + clockOffset;
 const advanceClock = (milliseconds) => {
   clockOffset += milliseconds;
 };
-const SIX_MINUTES = 6 * 60 * 1000;
+// Past the fifteen minutes an unmanaged verdict stays fresh.
+const SIXTEEN_MINUTES = 16 * 60 * 1000;
 
 // The real constructor wiring (_initLocalModelPolicy), token and scope handlers,
 // main policy lookup, policy manager, cache and binding file. Only the network,
 // the token store and the native servers are stand-ins.
 const handlers = new Map();
+const sessionOwners = createSessionOwners();
 let tokenState = { token: null, generation: 0 };
 let policyFetch = async () => {
   throw new Error("offline");
@@ -44,12 +47,18 @@ const electronStub = {
     requestSingleInstanceLock: () => true,
   },
   ipcMain: {
-    handle: (channel, fn) => handlers.set(channel, fn),
+    handle: (channel, fn) =>
+      handlers.set(
+        channel,
+        sessionOwners.trusting(channel, fn, () => tokenState.token)
+      ),
     on: () => {},
     removeHandler: () => {},
   },
   net: {
     fetch: (url, init) => {
+      const session = sessionOwners.answer(url, init);
+      if (session) return Promise.resolve(session);
       if (String(url).endsWith("/api/workspace-policy")) {
         fetchedHeaders.push(init.headers);
         return policyFetch(init);
@@ -122,8 +131,6 @@ const managed = (allowedLocalModels, updatedAt = "2026-11-02T00:00:00.000Z") =>
       }),
     },
   });
-
-const LLM_MODEL = "qwen3.5-0.8b-q4_k_m";
 
 function nativeServer() {
   return {
@@ -318,7 +325,7 @@ test("switching accounts cancels old-account work before the new verdict, which 
   const oldAccountJob = await app.gate.authorize("transcription", "base");
   const delayedOldAnswer = deferred();
   policyFetch = () => delayedOldAnswer.promise;
-  advanceClock(SIX_MINUTES);
+  advanceClock(SIXTEEN_MINUTES);
   void app.gate.resolve();
   await settle();
 
@@ -413,7 +420,7 @@ test("a blackholed network answers from the held verdict; the refresh's denial s
     return answer.promise;
   };
 
-  advanceClock(SIX_MINUTES);
+  advanceClock(SIXTEEN_MINUTES);
   const startedAt = performance.now();
   app.gate.release(await app.gate.authorize("transcription", "base"));
   app.gate.release(await app.gate.authorize("transcription", "base"));

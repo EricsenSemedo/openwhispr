@@ -33,6 +33,9 @@ import { approvalKey, useConnectorApprovalStore } from "../../stores/connectorAp
 import { useAgentInteractionStore } from "../../stores/agentInteractionStore";
 import { useSkillApprovalStore } from "../../stores/skillApprovalStore";
 import { readSkillCardRecord } from "../chat/skillCardRecord";
+import { isSavingNote, readNoteCardRecord, wroteNoteOrFolder } from "../chat/noteCardRecord";
+import { useNoteApprovalStore } from "../../stores/noteApprovalStore";
+import { isDesktopControlReleaseEnabled } from "../../config/desktopControlRelease";
 import { openProviderSettings } from "../../utils/describeProviderError";
 import { getSelectionInside } from "../../utils/assistantSelection";
 import { AgentProgressRow } from "./AgentProgressRow";
@@ -45,7 +48,14 @@ export interface ReadAloud {
   toggle: (id: string, markdown: string) => void;
 }
 
+export interface InsertAction {
+  assistantId: string;
+  insert?: () => void;
+  inserting?: boolean;
+}
+
 interface AssistantMessageProps {
+  insertAction?: InsertAction | null;
   message: Message;
   latest: boolean;
   /** A reply is running, so nothing new may start from this one. */
@@ -57,9 +67,10 @@ interface AssistantMessageProps {
 }
 
 const ACTION_BUTTON =
-  "flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring/40 disabled:opacity-40 disabled:hover:bg-transparent";
+  "flex size-7 items-center justify-center rounded-full text-secondary transition-colors hover:bg-text-primary/10 hover:text-primary focus:outline-none focus-visible:ring-1 focus-visible:ring-focus/40 disabled:opacity-40 disabled:hover:bg-transparent";
 
 function ResponseActions({
+  insertAction,
   message,
   latest,
   busy,
@@ -71,6 +82,9 @@ function ResponseActions({
   const helpEvidence = extractHelpEvidence(message.toolCalls);
   const { copied, copyText, confirmCopied } = useCopyFeedback(message.content);
   const speaking = readAloud.speakingId === message.id;
+  const savingNote = useNoteApprovalStore(
+    (state) => latest && isSavingNote(message, state.entries)
+  );
 
   const copy = async () => {
     const text = helpAnswerPlainText(message.content, helpEvidence, t, i18n?.resolvedLanguage);
@@ -85,7 +99,7 @@ function ResponseActions({
         <button
           type="button"
           onClick={() => onRegenerate(message)}
-          disabled={busy}
+          disabled={busy || savingNote}
           aria-label={t("agentWindow.actions.regenerate")}
           title={t("agentWindow.actions.regenerate")}
           className={ACTION_BUTTON}
@@ -98,15 +112,32 @@ function ResponseActions({
         onClick={() => void copy()}
         aria-label={t(copied ? "common.copied" : "common.copy")}
         title={t(copied ? "common.copied" : "common.copy")}
-        className={cn(ACTION_BUTTON, copied && "w-auto gap-1 px-2 text-foreground")}
+        className={cn(ACTION_BUTTON, copied && "w-auto gap-1 px-2 text-primary")}
       >
-        {copied ? <Check size={15} className="text-success" /> : <CopyRounded size={15} />}
+        {copied ? <Check size={15} className="text-green-solid" /> : <CopyRounded size={15} />}
         {copied && (
           <span className="text-xs" aria-live="polite">
             {t("common.copied")}
           </span>
         )}
       </button>
+      {insertAction &&
+        (insertAction.insert ? (
+          <button
+            type="button"
+            onPointerDown={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={insertAction.insert}
+            disabled={busy || savingNote || Boolean(insertAction.inserting)}
+            className={cn(ACTION_BUTTON, "w-auto px-2 text-xs font-medium")}
+          >
+            {t("agentWindow.actions.insert")}
+          </button>
+        ) : (
+          <span role="status" className="px-2 text-xs text-secondary">
+            {t("agentWindow.actions.insertFailed")}
+          </span>
+        ))}
       {message.dbId != null && (
         <button
           type="button"
@@ -128,13 +159,13 @@ function ResponseActions({
             speaking ? "agentWindow.actions.stopReading" : "agentWindow.actions.readAloud"
           )}
           title={t(speaking ? "agentWindow.actions.stopReading" : "agentWindow.actions.readAloud")}
-          className={cn(ACTION_BUTTON, speaking && "bg-primary/15 text-primary")}
+          className={cn(ACTION_BUTTON, speaking && "bg-brand-solid/15 text-brand-solid")}
         >
           <Volume size={15} />
         </button>
       )}
-      {latest && (
-        <span className="ms-auto flex items-center gap-1.5 text-[13px] text-muted-foreground/80">
+      {latest && !insertAction && (
+        <span className="ms-auto flex items-center gap-1.5 text-[13px] text-secondary/80">
           <TextSelect size={14} />
           {t("agentWindow.selectionHint")}
         </span>
@@ -154,7 +185,8 @@ function useStepsWithCards(messageId: string, steps: ToolCallInfo[]): Set<string
   const approvals = useConnectorApprovalStore((state) => withCards(state.entries));
   const interactions = useAgentInteractionStore((state) => withCards(state.entries));
   const skills = useSkillApprovalStore((state) => withCards(state.entries));
-  return new Set(`${approvals}\n${interactions}\n${skills}`.split("\n").filter(Boolean));
+  const notes = useNoteApprovalStore((state) => withCards(state.entries));
+  return new Set(`${approvals}\n${interactions}\n${skills}\n${notes}`.split("\n").filter(Boolean));
 }
 
 type AnswerPart = { step: ToolCallInfo } | { text: string; start: number };
@@ -191,7 +223,17 @@ const AssistantMessage = memo(function AssistantMessage(props: AssistantMessageP
   const withCards = useStepsWithCards(message.id, steps);
   const parts = answerParts(
     message,
-    steps.filter((step) => withCards.has(step.id) || readSkillCardRecord(step))
+    steps.filter(
+      (step) =>
+        withCards.has(step.id) ||
+        readSkillCardRecord(step) ||
+        readNoteCardRecord(step) ||
+        // The progress row excludes earlier turns. Keep their private write receipts visible.
+        (message.turn &&
+          step.startedAt != null &&
+          step.startedAt < message.turn.startedAt &&
+          wroteNoteOrFolder(step))
+    )
   );
   return (
     <div data-agent-message={message.id} className="flex flex-col gap-2">
@@ -203,7 +245,7 @@ const AssistantMessage = memo(function AssistantMessage(props: AssistantMessageP
           <div key={`text-${part.start}`} data-agent-answer>
             <MarkdownRenderer
               content={part.text}
-              className="text-[15px] leading-snug text-foreground selection:bg-primary selection:text-primary-foreground [&_li]:text-[15px] [&_ol]:space-y-0 [&_p]:text-[15px] [&_ul]:space-y-0"
+              className="text-[15px] leading-snug text-primary selection:bg-brand-solid selection:text-on-solid [&_li]:text-[15px] [&_ol]:space-y-0 [&_p]:text-[15px] [&_ul]:space-y-0"
             />
           </div>
         )
@@ -213,9 +255,13 @@ const AssistantMessage = memo(function AssistantMessage(props: AssistantMessageP
         <button
           type="button"
           onClick={() => openProviderSettings(message.error!.settingsTarget!)}
-          className="self-start rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          className="self-start rounded-sm text-xs font-medium text-brand-solid hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/40"
         >
-          {t("providerErrors.openSettings")}
+          {isDesktopControlReleaseEnabled() &&
+          (message.error.settingsTarget === "dictationAgent" ||
+            message.error.settingsTarget === "agentMode")
+            ? t("agentWindow.desktopModes.viewRecommendedModels")
+            : t("providerErrors.openSettings")}
         </button>
       )}
       {message.error?.technicalDetails && (
@@ -248,7 +294,7 @@ function UserMessage({ message }: { message: Message }) {
       )}
       <div
         dir="auto"
-        className="max-w-[85%] whitespace-pre-wrap rounded-[18px] bg-surface-3 px-3 py-2 dark:bg-surface-2 text-[14px] leading-5 text-foreground"
+        className="max-w-[85%] whitespace-pre-wrap rounded-[18px] bg-surface-tertiary px-3 py-2 text-[14px] leading-5 text-primary"
       >
         {message.content}
       </div>
@@ -290,7 +336,7 @@ function SelectionToolbar({
 }: {
   target: SelectionTarget;
   busy: boolean;
-  onFollowUp: () => void;
+  onFollowUp?: () => void;
   /** Absent for a reply that isn't saved yet: there is nothing to fork from. */
   onForkFrom?: () => void;
 }) {
@@ -305,7 +351,7 @@ function SelectionToolbar({
     if (toolbar) setPosition(placeSelectionToolbar(target, toolbar.getBoundingClientRect()));
   }, [target, forkable]);
   const item =
-    "flex h-full items-center gap-2 px-3.5 text-[15px] text-foreground transition-colors hover:bg-foreground/10 focus:outline-none focus-visible:bg-foreground/10 disabled:opacity-40";
+    "flex h-full items-center gap-2 px-3.5 text-[15px] text-primary transition-colors hover:bg-text-primary/10 focus:outline-none focus-visible:bg-text-primary/10 disabled:opacity-40";
   return (
     <div
       ref={toolbarRef}
@@ -313,16 +359,18 @@ function SelectionToolbar({
       aria-label={t("agentWindow.selectionToolbar")}
       // Keeps the selection while a button is pressed.
       onMouseDown={(event) => event.preventDefault()}
-      className="fixed z-30 flex h-10 items-center overflow-hidden rounded-full border border-border bg-popover shadow-[var(--shadow-card)]"
+      className="fixed z-30 flex h-10 items-center overflow-hidden rounded-full border border-default bg-surface-primary shadow-[var(--shadow-card)] dark:bg-surface-secondary"
       style={position ?? { top: 0, left: 0, visibility: "hidden" }}
     >
-      <button type="button" onClick={onFollowUp} className={item}>
-        <CornerDownLeft size={15} className="rtl:scale-x-[-1]" />
-        {t("agentWindow.followUp")}
-      </button>
+      {onFollowUp && (
+        <button type="button" onClick={onFollowUp} className={item}>
+          <CornerDownLeft size={15} className="rtl:scale-x-[-1]" />
+          {t("agentWindow.followUp")}
+        </button>
+      )}
       {onForkFrom && (
         <>
-          <span className="h-4 w-px bg-border" aria-hidden="true" />
+          {onFollowUp && <span className="h-4 w-px bg-border-default" aria-hidden="true" />}
           <button type="button" onClick={onForkFrom} disabled={busy} className={item}>
             <GitFork size={15} />
             {t("agentWindow.forkFromHere")}
@@ -334,6 +382,7 @@ function SelectionToolbar({
 }
 
 interface AgentMessageListProps {
+  insertAction?: InsertAction | null;
   messages: Message[];
   forkOrigin: ForkOrigin | null;
   onOpenParent: (conversationId: number) => void;
@@ -341,13 +390,20 @@ interface AgentMessageListProps {
   readAloud: ReadAloud;
   onRegenerate: (message: Message) => void;
   onFork: (messageId: string, selectedText?: string) => void;
-  onFollowUp: (selection: { messageId: string; text: string }) => void;
+  /** Absent in a voice call: its pill has no chip to show a follow-up with. */
+  onFollowUp?: (selection: { messageId: string; text: string }) => void;
   onContinue: () => void;
   emptyState: ReactNode;
+  /** Offer a way back to the newest line once the reader scrolls up (a call's transcript). */
+  backToLatest?: boolean;
 }
+
+// Further than this from the bottom, the reader has left the latest messages.
+const AWAY_FROM_BOTTOM_PX = 80;
 
 /** The chat, oldest first, scrolling inside the modal and following a reply while at the bottom. */
 export function AgentMessageList({
+  insertAction,
   messages,
   forkOrigin,
   onOpenParent,
@@ -358,8 +414,12 @@ export function AgentMessageList({
   onFollowUp,
   onContinue,
   emptyState,
+  backToLatest = false,
 }: AgentMessageListProps) {
-  const { scrollRef, handleScroll, handleWheel } = useStickToBottom<HTMLDivElement>(messages);
+  const { t } = useTranslation();
+  const { scrollRef, handleScroll, handleWheel, scrollToBottom } =
+    useStickToBottom<HTMLDivElement>(messages);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
   // The list's height as of its last resize: a scroll event that sees another
   // height was queued before the resize (the bottom pin), not the reader's.
   const viewportHeightRef = useRef(0);
@@ -374,12 +434,18 @@ export function AgentMessageList({
     if (!node) return;
     const measure = () => {
       viewportHeightRef.current = node.clientHeight;
+      if (backToLatest) {
+        setAwayFromBottom(
+          node.scrollHeight - node.scrollTop - node.clientHeight > AWAY_FROM_BOTTOM_PX
+        );
+      }
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(node);
+    if (node.firstElementChild) observer.observe(node.firstElementChild);
     return () => observer.disconnect();
-  }, [scrollRef]);
+  }, [backToLatest, scrollRef]);
 
   useEffect(() => {
     const update = () => setSelection(readSelection(scrollRef.current));
@@ -408,7 +474,11 @@ export function AgentMessageList({
         // The scroll that pins the bottom arrives a frame late; when the list
         // shrank meanwhile (the selected context opening above the composer)
         // it would read as the reader leaving the bottom.
-        if (event.currentTarget.clientHeight === viewportHeightRef.current) handleScroll();
+        const node = event.currentTarget;
+        if (node.clientHeight === viewportHeightRef.current) handleScroll();
+        setAwayFromBottom(
+          node.scrollHeight - node.scrollTop - node.clientHeight > AWAY_FROM_BOTTOM_PX
+        );
         setSelection(null);
       }}
       onWheel={handleWheel}
@@ -437,6 +507,14 @@ export function AgentMessageList({
                   key={message.id}
                   message={message}
                   latest={message.id === lastId}
+                  insertAction={
+                    message.id === lastId &&
+                    !message.isStreaming &&
+                    !message.error &&
+                    insertAction?.assistantId === message.id
+                      ? insertAction
+                      : null
+                  }
                   busy={busy}
                   readAloud={readAloud}
                   onRegenerate={onRegenerate}
@@ -448,14 +526,29 @@ export function AgentMessageList({
           </div>
         )}
       </div>
-      {selection && (
+      {backToLatest && awayFromBottom && (
+        <button
+          type="button"
+          onClick={() => {
+            scrollToBottom();
+            setAwayFromBottom(false);
+          }}
+          className="sticky bottom-1 z-10 mx-auto mt-2 flex h-8 w-fit items-center rounded-full border border-default bg-surface-secondary px-3.5 text-[13px] text-primary shadow-[var(--shadow-card)] transition-colors hover:bg-surface-tertiary focus:outline-none focus-visible:ring-1 focus-visible:ring-focus/40"
+        >
+          {t("agentWindow.backToLatest")}
+        </button>
+      )}
+      {selection && (onFollowUp || selectionSaved) && (
         <SelectionToolbar
           target={selection}
           busy={busy}
-          onFollowUp={() => {
-            onFollowUp(selection);
-            finishSelection();
-          }}
+          onFollowUp={
+            onFollowUp &&
+            (() => {
+              onFollowUp(selection);
+              finishSelection();
+            })
+          }
           onForkFrom={
             selectionSaved
               ? () => {

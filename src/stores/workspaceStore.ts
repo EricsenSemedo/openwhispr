@@ -11,6 +11,7 @@ import {
   withDefaultFirst,
 } from "../lib/workspaceSwitcher";
 import { isControlPanelWindow } from "../utils/windowContext";
+import { clearCachedLeaderboards } from "../lib/insightsCache";
 
 interface WorkspaceState {
   workspaces: Workspace[];
@@ -50,7 +51,7 @@ interface WorkspaceState {
    * server: an answer to a request sent before that change is dropped, and a new one is sent.
    */
   refresh: (options?: { fresh?: boolean }) => Promise<void>;
-  createWorkspace: (name: string) => Promise<Workspace>;
+  createWorkspace: (name: string, options?: { discoverable?: boolean }) => Promise<Workspace>;
   refreshMembers: (workspaceId: string) => Promise<void>;
 }
 
@@ -206,6 +207,29 @@ function readWorkspaceListCache(
   }
 }
 
+/** Restore an offline account's list without attempting an authenticated request. */
+export function hydrateCachedWorkspaces(accountId: string): void {
+  if (
+    accountId !== usePolicyStore.getState().accountId ||
+    useWorkspaceStore.getState().workspaces.length > 0
+  ) {
+    return;
+  }
+  const cached = readWorkspaceListCache(accountId);
+  if (!cached) {
+    useWorkspaceStore.setState({ loaded: true, error: true });
+    return;
+  }
+  const defaultWorkspaceId = resolveDefaultWorkspaceId(cached);
+  useWorkspaceStore.setState({
+    workspaces: withDefaultFirst(cached, defaultWorkspaceId),
+    defaultWorkspaceId,
+    listAccountId: accountId,
+    loaded: true,
+    error: true,
+  });
+}
+
 /**
  * The default workspace of the last list the signed-in account saw, for a window that loads no
  * list of its own (the dictation window). Null when there is no recent list, or it names none.
@@ -310,8 +334,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setActiveWorkspaceId: (id) => selectActiveWorkspace(id, "user"),
 
   forgetWorkspace: (id) => {
-    // The Enterprise workspace that stood in as the default is gone: this session's answer that
-    // the account gets no default of its own no longer holds.
+    // The workspace that stood in as the default is gone: this session's answer that the account
+    // gets no default of its own no longer holds.
     if (id === get().defaultWorkspaceId) askForDefaultAgain();
     const workspaces = get().workspaces.filter((w) => w.id !== id);
     const defaultWorkspaceId = resolveDefaultWorkspaceId(workspaces);
@@ -477,7 +501,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (!current()) return;
       const toRelocate = await confirmedLost([...new Set([...lost, ...orphaned])]);
       if (!current()) return;
-      if (toRelocate.length > 0) await relocateLostWorkspaces(toRelocate, current);
+      if (toRelocate.length > 0) {
+        // A workspace lost elsewhere takes its leaderboard with it.
+        clearCachedLeaderboards();
+        await relocateLostWorkspaces(toRelocate, current);
+      }
     })().finally(() => {
       if (refreshPromise === request) refreshPromise = null;
     });
@@ -486,9 +514,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     return request;
   },
 
-  createWorkspace: async (name) => {
+  createWorkspace: async (name, options) => {
     const generation = accountGeneration;
-    const workspace = await WorkspacesService.create(name);
+    const workspace = await WorkspacesService.create(name, options);
+    // A new workspace is a new leaderboard scope.
+    clearCachedLeaderboards();
     if (generation === accountGeneration) {
       set((s) => ({ workspaces: [...s.workspaces, workspace] }));
       // A list request sent before the create would answer without it and drop it again.
@@ -582,7 +612,7 @@ export async function publishWorkspaceScope(
     useWorkspaceStore.getState();
   // A provisional pick isn't final (D46): main files unattended notes into the default's Private
   // (the pending row the bind folds into it) and saves no scope for launch that names the pick.
-  // One that is the default (an Enterprise workspace standing in) is published as is: main files
+  // One that is the default (a workspace standing in) is published as is: main files
   // into it either way, and it still scopes main's teamspaces.
   const scope = {
     activeWorkspaceId:
@@ -650,8 +680,8 @@ async function orphanedPrivateWorkspaces(
   if (!(await publishWorkspaceScope(isCurrent)) || !isCurrent()) return [];
   let spaces: SpaceItem[];
   try {
-    // Bound first, whatever the bridge has sent: a Private that was the default until now (an
-    // Enterprise workspace that stood in) keeps its mark until then, and main never moves one.
+    // Bound first, whatever the bridge has sent: a Private that was the default until now (a
+    // workspace that stood in) keeps its mark until then, and main never moves one.
     const bound = await api.bindDefaultPrivateSpace?.(defaultWorkspaceId, accountId);
     if (!isCurrent() || (bound && !bound.success)) return [];
     spaces = await api.getSpaces();
@@ -745,9 +775,9 @@ function askForDefaultAgain(): void {
 /**
  * Has the server make the account's default workspace (`name` is used the first time only),
  * then reads the list again so it shows. Asked once per account session; a failure is asked
- * again on the next call, and so is an answer that no longer holds (the Enterprise workspace
- * that stood in as the default is gone). `again` asks even after an answer, for Retry, and
- * then reads the list again whatever the answer: with no default made (enterprise_managed) or
+ * again on the next call, and so is an answer that no longer holds (the workspace that stood in
+ * as the default is gone). `again` asks even after an answer, for Retry, and then reads the
+ * list again whatever the answer: with no default made (enterprise_managed, workspace_member) or
  * a failed request, a fresh list is what can still show one.
  */
 export function ensureDefaultWorkspace(
@@ -768,13 +798,15 @@ export function ensureDefaultWorkspace(
       const workspace = await WorkspacesService.ensureDefault(name);
       if (generation !== accountGeneration) return;
       if (epoch === defaultEnsureEpoch) defaultEnsuredGeneration = generation;
-      // An Enterprise member gets none: their Enterprise workspace stays the default.
+      // An Enterprise member, or someone in another's workspace, gets none: it stands in.
       const listed =
         !workspace ||
         useWorkspaceStore
           .getState()
           .workspaces.some((w) => w.id === workspace.id && w.is_default === true);
       if (!listed) {
+        // A new default workspace is a new leaderboard scope.
+        clearCachedLeaderboards();
         listRead = true;
         await useWorkspaceStore.getState().refresh({ fresh: true });
       }

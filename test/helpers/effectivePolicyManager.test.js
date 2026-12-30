@@ -41,6 +41,7 @@ function orgPolicyKeyPaths() {
 test("merging keeps every OrgPolicy field", () => {
   const policy = JSON.parse(require("./fixtures/admin-mdm-device-values.json").Policy);
   policy.features.memoryEnabled = true;
+  policy.features.desktopControlEnabled = true;
   for (const key of orgPolicyKeyPaths())
     assert.ok(
       key.reduce((value, part) => value?.[part], policy) !== undefined,
@@ -73,6 +74,7 @@ test("effective merge intersects permissions without granting disjoint modes", (
   workspace.transcription.allowedModes = ["local"];
   device.transcription.allowedByokProviders = [];
   device.features.meetingRecordingEnabled = false;
+  workspace.features.apiAccessEnabled = false;
   device.dataRetention.audioRetentionMaxDays = 7;
   workspace.dataRetention.localHistoryMode = "always_off";
   device.requiredLocalModels = ["tiny"];
@@ -82,6 +84,7 @@ test("effective merge intersects permissions without granting disjoint modes", (
   const result = mergePolicies([device, workspace]);
   assert.deepEqual(result.transcription.allowedByokProviders, []);
   assert.equal(result.features.meetingRecordingEnabled, false);
+  assert.equal(result.features.apiAccessEnabled, false);
   assert.equal(result.dataRetention.audioRetentionMaxDays, 7);
   assert.equal(result.dataRetention.localHistoryMode, "always_off");
   assert.deepEqual(result.requiredLocalModels, ["base", "tiny"]);
@@ -229,6 +232,64 @@ test("network boundary blocks direct renderer, public, WebSocket and credentiale
   );
 });
 
+test("required sign-in permits a path-prefixed auth server base path on control origins", () => {
+  const { getAuthBasePath } = require("../../src/helpers/authSessionUrl");
+  const signIn = {
+    deviceReady: true,
+    deviceManaged: true,
+    success: false,
+    status: "error",
+    code: "POLICY_SIGN_IN_REQUIRED",
+  };
+  const origins = ["https://auth.example"];
+  const authBasePath = getAuthBasePath("https://auth.example/tenant/api/auth/");
+  assert.equal(authBasePath, "/tenant/api/auth");
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      signIn,
+      "https://auth.example/tenant/api/auth/get-session",
+      origins,
+      authBasePath
+    ),
+    true
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      signIn,
+      "https://auth.example/api/auth/get-session",
+      origins,
+      authBasePath
+    ),
+    true
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      signIn,
+      "https://auth.example/tenant/api/auth-other/get-session",
+      origins,
+      authBasePath
+    ),
+    false
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(signIn, "https://auth.example/api/reason", origins, authBasePath),
+    false
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      signIn,
+      "https://other.example/tenant/api/auth/get-session",
+      origins,
+      authBasePath
+    ),
+    false
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(signIn, "https://auth.example/api/reason", origins, "/"),
+    false
+  );
+});
+
 test("required sign-in permits email discovery only on configured control origins", () => {
   const pending = {
     deviceReady: true,
@@ -260,6 +321,102 @@ test("required sign-in permits email discovery only on configured control origin
       false
     );
   }
+});
+
+test("required sign-in permits desktop sign-in token exchange on control origins only", () => {
+  const pending = {
+    deviceReady: true,
+    deviceManaged: true,
+    success: false,
+    status: "error",
+    code: "POLICY_SIGN_IN_REQUIRED",
+  };
+  const origins = ["https://auth.example"];
+
+  for (const basePath of [null, "/", "/api/auth"]) {
+    assert.equal(
+      devicePolicyNetworkAllowed(
+        pending,
+        "https://auth.example/api/desktop-signin/token",
+        origins,
+        basePath
+      ),
+      true
+    );
+    assert.equal(
+      devicePolicyNetworkAllowed(
+        pending,
+        "https://auth.example/api/desktop-signin/google",
+        origins,
+        basePath
+      ),
+      false
+    );
+    assert.equal(
+      devicePolicyNetworkAllowed(
+        pending,
+        "https://auth.example/api/desktop-signin/token/extra",
+        origins,
+        basePath
+      ),
+      false
+    );
+  }
+
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      pending,
+      "https://auth.example/tenant/api/desktop-signin/token",
+      origins,
+      "/tenant/api/auth"
+    ),
+    true
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      pending,
+      "https://auth.example/api/desktop-signin/token",
+      origins,
+      "/tenant/api/auth"
+    ),
+    true
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      pending,
+      "https://auth.example/tenant/api/desktop-signin/google",
+      origins,
+      "/tenant/api/auth"
+    ),
+    false
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      pending,
+      "https://auth.example/tenant/api/desktop-signin/token",
+      origins,
+      "/tenant"
+    ),
+    true
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      pending,
+      "https://other.example/api/desktop-signin/token",
+      origins,
+      "/api/auth"
+    ),
+    false
+  );
+  assert.equal(
+    devicePolicyNetworkAllowed(
+      pending,
+      "https://other.example/tenant/api/desktop-signin/token",
+      origins,
+      "/tenant/api/auth"
+    ),
+    false
+  );
 });
 
 test("the network guard enforces only a device policy, and not while a verdict loads", () => {
@@ -540,4 +697,61 @@ test("pending workspace decisions intersect device changes with held account res
     assert.equal(manager.invalidate().policy, null, "another account inherits no held policy");
     manager.stop();
   }
+});
+
+test("effective attendee policy preserves both sources and reloads legacy cached policy", async () => {
+  const device = defaultDevicePolicy();
+  const workspace = defaultDevicePolicy();
+  device.meetings = { externalAttendees: "future", internalDomains: ["SUB.Example.com"] };
+  workspace.meetings = {
+    externalAttendees: "allowed",
+    internalDomains: ["example.com", "sub.example.com"],
+  };
+  assert.equal(mergePolicies([device]).meetings.externalAttendees, "blocked");
+  assert.equal(mergePolicies([workspace]).meetings.externalAttendees, "allowed");
+  assert.deepEqual(mergePolicies([workspace, device]).meetings, {
+    transcriptionStart: "automatic",
+    participantNotification: "off",
+    externalAttendees: "blocked",
+    internalDomains: ["example.com", "sub.example.com"],
+  });
+  const legacy = defaultDevicePolicy();
+  delete legacy.meetings;
+  const manager = createEffectivePolicyManager({
+    devicePolicy: { getSnapshot: () => absentDevice, subscribe: () => () => {} },
+    workspacePolicyManager: {
+      heldPolicy: () => ({ ...member, success: true, managed: true, policy: legacy }),
+    },
+    getScope: () => member,
+  });
+  const result = await manager.getPolicy({ held: true });
+  assert.equal(result.policy.meetings.externalAttendees, "allowed");
+  assert.deepEqual(result.policy.meetings.internalDomains, []);
+});
+
+test("notification defaults off and either policy can require it, including a future string", () => {
+  const legacy = defaultDevicePolicy();
+  delete legacy.meetings;
+  const off = { ...legacy, meetings: { participantNotification: "off" } };
+  assert.equal(mergePolicies([legacy, off]).meetings.participantNotification, "off");
+  for (const mode of ["required", "future"]) {
+    const strict = { ...legacy, meetings: { participantNotification: mode } };
+    for (const sources of [
+      [strict, off],
+      [off, strict],
+    ]) {
+      assert.equal(mergePolicies(sources).meetings.participantNotification, "required");
+    }
+  }
+});
+
+test("an MDM-required notice survives the device reader and a workspace that leaves it off", () => {
+  const device = normalizeDeviceValues(require("./fixtures/admin-mdm-device-values.json"));
+  const workspace = defaultDevicePolicy();
+  workspace.meetings = { participantNotification: "off" };
+  for (const result of [
+    resolveEffectivePolicy(device, null, guest),
+    resolveEffectivePolicy(device, { success: true, managed: true, policy: workspace }, member),
+  ])
+    assert.equal(result.policy.meetings.participantNotification, "required");
 });

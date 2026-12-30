@@ -78,7 +78,7 @@ class DebugLogger {
         appVersion: app.getVersion(),
         platform: process.platform,
         // The OS build decides which system-audio capture a meeting can use
-        // (Windows process loopback needs 10 2004+, the macOS tap 14.2+).
+        // (the macOS tap needs 14.2+).
         osRelease: os.release(),
         osVersion: os.version(),
         arch: process.arch,
@@ -428,11 +428,16 @@ class DebugLogger {
   }
 
   close() {
-    if (this.logStream) {
-      this.log("📝 Debug logger closing");
-      this.logStream.end();
-      this.logStream = null;
-    }
+    this.fileLoggingPending = false;
+    this.fileLoggingEnabled = false;
+    const stream = this.logStream;
+    this.logStream = null;
+    if (!stream || stream.closed || stream.destroyed) return Promise.resolve();
+    return new Promise((resolve) => {
+      stream.once("close", resolve);
+      stream.once("error", resolve);
+      stream.end();
+    });
   }
 }
 
