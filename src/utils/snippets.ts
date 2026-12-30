@@ -116,7 +116,7 @@ function protectedRanges(text: string): Array<[number, number]> {
       /\b(?:literal|literally|word|words|phrase|trigger|snippet|keyword|quote|quoted|spell|spelled|named|called|variable|string|code|print)\b/i.test(
         line
       ) ||
-      /(?:\b(?:const|let|var|import)\s|[\p{L}_][\p{L}\p{N}_]*\s*(?:=>|==|=(?!=))|[{}]|^\s*return\b.*;)/u.test(line)
+      /(?:\b(?:const|let|var|import)\s|[\p{L}_][\p{L}\p{N}_]*\s*(?:=>|==|=(?!=))|[{}]|^\s*return\b.*;)/u.test(line.replace(VARIABLE_PATTERN, ""))
     ) {
       ranges.push([offset, offset + line.length]);
     }
@@ -383,8 +383,9 @@ export function expandSnippets(
   // NFC so a decomposed "I" + U+0307 in the transcript recombines into İ.
   const normalized = text.normalize("NFC");
   // An utterance that is only a trigger ("My portfolio.") becomes exactly the
-  // saved text, without the punctuation dictation added around it.
-  const whole = normalizeWhole(normalized);
+  // saved text, without the punctuation dictation added around it. "?" and "!"
+  // carry meaning, so they are kept (same rule as standaloneSnippetTrigger).
+  const whole = /[?!？！]\s*$/u.test(normalized) ? "" : normalizeWhole(normalized);
   const exact = whole && snippets!.find((s) => normalizeWhole(s?.trigger ?? "") === whole);
   if (exact && !protectedRanges(normalized).some(([a, b]) => a < normalized.length && b > 0)) {
     return resolveSnippetVariables(exact.replacement, variables);

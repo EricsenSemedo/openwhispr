@@ -798,6 +798,8 @@ test("inventory lists every userData, cache, and temp path the app builds", () =
   ];
   // Entries the scan can't read, checked by hand.
   const reviewed = [
+    // This fork: settings of the local adapter, written by hand, with no dictations in them.
+    "src/helpers/flowAdapter.js: userData local-dictation-options.json",
     // Downloaded GPU packs, with nothing of the user's in them.
     "src/helpers/gpuBinaryManager.js: temp asset.name",
     "src/helpers/gpuBinaryManager.js: temp temp-extract-",

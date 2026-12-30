@@ -1804,6 +1804,7 @@ test("before-quit stops in-flight meeting starts before closing the meeting audi
     "meetingAecManager",
     "textEditMonitor",
     "managedDevicePolicy",
+    "localAsrRuntime",
   ])
     context[name] = null;
   require("node:vm").runInNewContext(`${listener}\n${teardown}`, context);

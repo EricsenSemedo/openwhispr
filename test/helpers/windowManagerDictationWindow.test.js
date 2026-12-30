@@ -864,7 +864,7 @@ test("refreshing the UI language refreshes dictation, control panel, and assista
   manager.refreshLocalizedUi();
   assert.equal(refreshes, 1);
   assert.equal(titles.main, "window.voiceRecorderTitle");
-  assert.equal(titles.controlPanel, "window.controlPanelTitle");
+  assert.equal(titles.controlPanel, "Local Dictation"); // this fork's own name
 });
 
 test("unavailable dictation and control panel windows return a localized message", async () => {

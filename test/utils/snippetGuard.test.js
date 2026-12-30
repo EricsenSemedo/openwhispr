@@ -20,6 +20,7 @@ test("saved text is inserted exactly and never expanded again", () => {
 test("a trigger-only utterance becomes exactly the saved text", () => {
   const link = [{ trigger: "my portfolio", replacement: "https://example.com\n" }];
   assert.equal(expandSnippets("My portfolio.", link), "https://example.com\n");
+  assert.equal(expandSnippets("My portfolio?", link), "https://example.com\n?");
 });
 
 test("quotes, code and lines about words are left alone", () => {
