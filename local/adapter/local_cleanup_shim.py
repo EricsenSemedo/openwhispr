@@ -29,6 +29,7 @@ Phone link (optional, 127.0.0.1:18766 behind tailscale serve): /v1/health,
 /v1/cleanup, /v1/dictionary for the Android keyboard; see FLOW-PARITY.md.
 """
 from __future__ import annotations
+import contextlib
 import importlib.util
 import json
 import os
@@ -45,6 +46,7 @@ from cleanup_filter import clean_text
 import flow_context
 import flow_learn
 import flow_llm
+import flow_power
 import flow_recovery
 import flow_style
 import flow_text
@@ -125,6 +127,39 @@ def rotate_own_log(path: Path | None = None) -> bool:
 
 RESTARTER = flow_recovery.Restarter(lambda: profile_dir(), log)
 asr.recover_backend = RESTARTER.recover_speech
+
+# The supervisor stops idle models. A request that needs one holds a lease.
+POWER = flow_power.from_environment()
+_audio = threading.local()  # .lease: the speech lease of the request on this thread
+
+
+def wait_for_speech():
+    """Before the first decode of a clip: a sleeping speech server is started and
+    waited for here, so it never looks like a broken one to flow_recovery."""
+    lease = getattr(_audio, 'lease', None)
+    if lease is None:
+        return
+    t0 = time.monotonic()
+    ready = lease.wait(flow_power.SPEECH_WAIT_S)
+    ms = round((time.monotonic() - t0) * 1000)
+    if ready is False or ms >= 200:
+        log('speech-wake', ready=ready, ms=ms)
+
+
+asr.wait_for_backend = wait_for_speech
+MODEL_MIN_S = 1.0  # time the cleanup model needs after it woke; less is not worth starting
+
+
+def clean_when_awake(text, *, cfg, **kw):
+    """clean_with_model, or the rules text when the model is still loading. The
+    wait is part of the normal time budget, never added to it."""
+    with POWER.use('cleanup') as lease:
+        t0 = time.monotonic()
+        if lease.wait(max(0.2, cfg['timeoutMs'] / 1000 - MODEL_MIN_S)) is False:
+            return None, {'engine': 'rules', 'fallback': 'waking',
+                          'ms': round((time.monotonic() - t0) * 1000)}
+        waited = round((time.monotonic() - t0) * 1000)
+        return flow_llm.clean_with_model(text, cfg=dict(cfg, timeoutMs=cfg['timeoutMs'] - waited), **kw)
 
 
 def options():
@@ -248,8 +283,8 @@ def flow_cleanup(text, *, ctx, category, vocabulary, settings, use_rules=True):
         cfg = dict(cfg)
         # Long dictations get proportionally longer before falling back.
         cfg['timeoutMs'] = min(cfg.get('timeoutMs', 2500) + 20 * words, cfg.get('maxTimeoutMs', 6000))
-        out, llm_info = flow_llm.clean_with_model(text, ctx=ctx, style=style, category=category,
-                                                  vocabulary=vocabulary, hints=hints, cfg=cfg)
+        out, llm_info = clean_when_awake(text, ctx=ctx, style=style, category=category,
+                                         vocabulary=vocabulary, hints=hints, cfg=cfg)
         info.update(llm_info)
         if llm_info.get('deviceLost'):
             # llama-server answers this after the GPU device is lost, and it keeps
@@ -397,8 +432,11 @@ def learn(body, settings):
     # Review only. The app saves the accepted words to its dictionary and
     # then calls /v1/flow/remember, so pairs are never stored for words the
     # app gave up on (timeout) or no longer wants (auto-learn switched off).
-    accepted, rejected = flow_learn.review(pairs, sentence, ask_model(cfg) if cfg else unavailable,
-                                           budget=6.0)
+    ask = unavailable
+    with (POWER.use('cleanup') if cfg else contextlib.nullcontext()) as lease:
+        if cfg and lease.wait(1.5) is not False:
+            ask = ask_model(cfg)
+        accepted, rejected = flow_learn.review(pairs, sentence, ask, budget=6.0)
     log('learn', accepted=[a['why'] for a in accepted], rejected=[r['why'] for r in rejected])
     return {'accepted': accepted, 'rejected': rejected}
 
@@ -476,11 +514,18 @@ class LocalCleanupShim(asr.ShimHandler):
     def do_GET(self):
         if not self._host_ok():
             return
-        if self.path.rstrip('/') == '/v1/flow/dictionary':
+        path = self.path.rstrip('/')
+        if path == '/v1/flow/dictionary':
             if self.headers.get('Origin') is not None:
                 self._send_json(403, {'error': 'Flow endpoints are for the local app process only'})
                 return
             self._send_json(200, dictionary_payload())
+            return
+        # Asleep is healthy: the next dictation starts the model. Asking keeps nothing awake.
+        if path in ('/health', '/models', '/v1/models') and POWER.resting('nemo'):
+            self._send_json(200, {'ready': True, 'capabilities': ['asr'], 'asleep': True} if path == '/health' else
+                            {'object': 'list', 'data': [{'id': 'parakeet-v3-q8', 'object': 'model',
+                                                         'owned_by': 'local'}]})
             return
         super().do_GET()
 
@@ -502,23 +547,15 @@ class LocalCleanupShim(asr.ShimHandler):
         if path in self.FLOW_POST:
             self._flow_post(path)
             return
-        if path not in self.CHAT_PATHS:
-            # Audio and any other path: unchanged ASR shim behaviour.
-            if path in self.AUDIO_PATHS and self._origin_allowed():
+        if path in self.AUDIO_PATHS:
+            # Taken before the body is read, so a sleeping model starts at once.
+            with POWER.use('speech') as _audio.lease:
                 try:
-                    settings = options()
-                    if settings.get('contextAwareness') is True:
-                        CONTEXT.start_capture()
-                    cfg = llm_config(settings)
-                    if cfg:
-                        # The app isn't known yet; keep both prompts warm.
-                        vocabulary, hints = warm_prefix()
-                        for category in ('other', 'agent'):
-                            threading.Thread(target=flow_llm.warm, args=(
-                                cfg, category, vocabulary, hints, style_for(category, settings)),
-                                daemon=True).start()
-                except Exception:
-                    pass  # extras must never block speech recognition
+                    self._post_audio()
+                finally:
+                    _audio.lease = None
+            return
+        if path not in self.CHAT_PATHS:
             super().do_POST()
             return
         if not self._origin_allowed():
@@ -537,6 +574,24 @@ class LocalCleanupShim(asr.ShimHandler):
             self._send_json(200, cleanup_completion(body))
         except ValueError as exc:
             self._send_json(400,{'error':str(exc)})
+
+    def _post_audio(self):
+        if self._origin_allowed():
+            try:
+                settings = options()
+                if settings.get('contextAwareness') is True:
+                    CONTEXT.start_capture()
+                cfg = llm_config(settings)
+                if cfg and POWER.states().get('cleanup-llm', 'awake') == 'awake':
+                    # The app isn't known yet; keep both prompts warm.
+                    vocabulary, hints = warm_prefix()
+                    for category in ('other', 'agent'):
+                        threading.Thread(target=flow_llm.warm, args=(
+                            cfg, category, vocabulary, hints, style_for(category, settings)),
+                            daemon=True).start()
+            except Exception:
+                pass  # extras must never block speech recognition
+        super().do_POST()
 
     def _flow_post(self, path):
         arrived = time.monotonic()

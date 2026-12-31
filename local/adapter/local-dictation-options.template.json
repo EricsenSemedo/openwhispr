@@ -1,4 +1,5 @@
 {
+  "idleUnloadMinutes": 15,
   "dualShortcut": true,
   "holdMs": 150,
   "doubleTapMs": 350,

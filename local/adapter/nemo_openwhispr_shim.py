@@ -198,6 +198,8 @@ def tail_padded_copy(wav_path: str, seconds: float = RETRY_TAIL_SECONDS) -> str 
 # Set by the adapter (flow_recovery): called with a probe after a decode failed
 # because of the server. Returns True when decoding again is worth trying.
 recover_backend = None
+# Set by the adapter (flow_power): waits while a sleeping speech server loads.
+wait_for_backend = None
 
 
 def timed_out(exc: Exception) -> bool:
@@ -258,6 +260,8 @@ def backend_answers(model: str) -> bool | None:
 
 
 def transcribe_recovering(wav_path: str, model: str, language: str | None, prompt: str | None) -> str:
+    if wait_for_backend is not None:
+        wait_for_backend()
     try:
         return transcribe(wav_path, model, language, prompt)
     except Exception as exc:
